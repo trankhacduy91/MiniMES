@@ -68,11 +68,27 @@ public sealed class CompleteWorkOrderValidator : TransitionValidator<CompleteWor
     public CompleteWorkOrderValidator() => RuleFor(x => x.Reason).MaximumLength(WorkOrder.ReasonMaxLength);
 }
 
-public sealed class CompleteWorkOrderHandler(IAppDbContext db, TimeProvider time) : IRequestHandler<CompleteWorkOrderCommand, WorkOrderDetailDto>
+// M8: WorkOrderCompleted is published before the save, so what its handlers add (the ERP outbox rows) is written by
+// the same SaveChanges as the status: both or neither (rule I8).
+public sealed class CompleteWorkOrderHandler(IAppDbContext db, TimeProvider time, IPublisher publisher)
+    : IRequestHandler<CompleteWorkOrderCommand, WorkOrderDetailDto>
 {
-    public Task<WorkOrderDetailDto> Handle(CompleteWorkOrderCommand cmd, CancellationToken ct)
-        => Transition.RunAsync(db, cmd.Id, cmd.RowVersion, wo => wo.Complete(cmd.Reason, time.GetUtcNow().UtcDateTime), ct);
+    public async Task<WorkOrderDetailDto> Handle(CompleteWorkOrderCommand cmd, CancellationToken ct)
+    {
+        var now = time.GetUtcNow().UtcDateTime;
+        var wo = await db.LoadWorkOrderAsync(cmd.Id, ct);
+        db.ApplyRowVersion(wo, cmd.RowVersion);
+        wo.Complete(cmd.Reason, now);
+        await publisher.Publish(new WorkOrderCompleted(wo.Id, wo.QtyGoodLastStep, now), ct);
+        await db.SaveChangesAsync(ct);
+        return await db.GetWorkOrderDtoAsync(wo.Id, ct);
+    }
 }
+
+// M8: a work order has just become Completed (by the last good scan, or by a supervisor). Published inside the
+// transaction that completes it; handlers only add rows to the DbContext, the publisher saves. QtyGood is passed in
+// because the counters are updated in SQL and a loaded entity may be stale.
+public sealed record WorkOrderCompleted(int WoId, int QtyGood, DateTime At) : INotification;
 
 public sealed record CloseWorkOrderCommand(int Id, string RowVersion) : IRequest<WorkOrderDetailDto>, IWorkOrderTransition;
 

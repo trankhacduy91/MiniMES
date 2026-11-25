@@ -132,17 +132,30 @@ public sealed class ScanExecutor(IAppDbContext db, ICurrentUser user, TimeProvid
             else await counter.ExecuteUpdateAsync(s => s.SetProperty(o => o.QtyNg, o => o.QtyNg + 1), ct);
 
             // Rule R10 of M2: the planned good quantity at the last step completes the order.
+            int? completedWithGood = null;
             if (result == ScanResult.Ok && isLast)
             {
                 var good = await counter.Select(o => o.QtyGood).SingleAsync(ct);
                 wo ??= await db.WorkOrders.SingleAsync(w => w.Id == serial.WorkOrderId, ct);
-                if (wo.TryAutoComplete(good, ctx.NowUtc)) await db.SaveChangesAsync(ct);
+                if (wo.TryAutoComplete(good, ctx.NowUtc))
+                {
+                    await db.SaveChangesAsync(ct);
+                    completedWithGood = good;
+                }
             }
 
             // M6: material consumption (SerialComponent, lot quantity) in this same transaction.
             if (result == ScanResult.Ok)
                 await publisher.Publish(new SerialScannedOk(serial.Id, serial.SerialNo, serial.WorkOrderId, ctx.Station.Id,
                     step!.Seq, scanLog.Id, ctx.NowUtc), ct);
+
+            // M8: AFTER the consumption above, not where the order completes: the last step may consume material
+            // too, and the goods issue built from SerialComponent must include this last board's parts.
+            if (completedWithGood is { } qtyGood)
+            {
+                await publisher.Publish(new Planning.WorkOrderCompleted(serial.WorkOrderId, qtyGood, ctx.NowUtc), ct);
+                await db.SaveChangesAsync(ct);
+            }
         }
 
         if (isRepair) return Recorded(new("Ok", "Repair check-in: repair the board, then complete the repair.", null, null, null, false));

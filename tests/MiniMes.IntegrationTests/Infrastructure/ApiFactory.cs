@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using MediatR;
+using MiniMes.Application.Planning;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.EntityFrameworkCore;
@@ -44,6 +45,9 @@ public sealed class ApiFactory(SqlServerFixture sql, int? mqttPort = null) : Web
             // M6 step 5 (g): a second consumption handler, after the real one, that can be made to fail.
             services.AddSingleton(ConsumptionFault);
             services.AddTransient<INotificationHandler<SerialScannedOk>, ConsumptionFaultHandler>();
+            // M8 step 5: a second WorkOrderCompleted handler, after the outbox one, that can be made to fail.
+            services.AddSingleton(CompletionFault);
+            services.AddTransient<INotificationHandler<WorkOrderCompleted>, CompletionFaultHandler>();
         });
     }
 
@@ -56,6 +60,20 @@ public sealed class ApiFactory(SqlServerFixture sql, int? mqttPort = null) : Web
     public QueryBarrier QueryBarrier { get; } = new();
 
     public ConsumptionFault ConsumptionFault { get; } = new();
+
+    public CompletionFault CompletionFault { get; } = new();
+}
+
+// Makes the completion of one work order throw after the ERP outbox rows were added (M8 rule I8).
+public sealed class CompletionFault
+{
+    public volatile int FailForWoId;
+}
+
+public sealed class CompletionFaultHandler(CompletionFault fault) : INotificationHandler<WorkOrderCompleted>
+{
+    public Task Handle(WorkOrderCompleted e, CancellationToken ct)
+        => e.WoId == fault.FailForWoId ? throw new InvalidOperationException("Injected completion failure.") : Task.CompletedTask;
 }
 
 // Makes the consumption of one serial throw, to prove the scan rolls back with it (M6 2.5).
