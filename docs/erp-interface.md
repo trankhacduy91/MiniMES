@@ -162,7 +162,7 @@ Message không đọc được (JSON hỏng, thiếu `messageId`/`messageType`, 
 
 ## 5. Topology RabbitMQ
 
-Bên **nhận** khai báo exchange/queue/binding lúc khởi động (khai báo lặp lại là idempotent).
+Cả MES và MockErp khai báo **toàn bộ** exchange/queue/binding lúc khởi động (khai báo lặp lại là idempotent), với cùng tham số (`ErpTopology` trong Contracts; khác tham số thì RabbitMQ báo `PRECONDITION_FAILED`). Lý do: exchange không có queue nào bind sẽ bỏ message, nên bên gửi chạy trước bên nhận lần đầu vẫn không mất gì.
 
 | Exchange (direct) | Routing key | Queue | Bên đọc | Nội dung |
 | --- | --- | --- | --- | --- |

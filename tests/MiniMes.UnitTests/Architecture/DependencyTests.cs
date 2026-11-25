@@ -35,6 +35,9 @@ public class DependencyTests
         // the MES and must run while the MES and its database are down (spec M4b 2.1, rule G2).
         new("MiniMes.EdgeGateway", ["MiniMes.Contracts"],
             ["Microsoft.EntityFrameworkCore", "Microsoft.Data.SqlClient"]),
+        // M8: the mock ERP is another company's system: it knows the MES only through the message contract.
+        new("MiniMes.MockErp", ["MiniMes.Contracts"],
+            ["Microsoft.EntityFrameworkCore", "Microsoft.Data.SqlClient"]),
     ];
 
     public static TheoryData<string> ProjectNames

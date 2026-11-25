@@ -27,6 +27,7 @@ Rule dự án cho Claude Code. Đọc file này trước mọi task; khi rule �
 - MediatR **12.x** (Apache 2.0) — không nâng lên v13+ (license thương mại). FluentValidation, Serilog, JWT.
 - WPF + MVVM (CommunityToolkit.Mvvm), OxyPlot (thư viện biểu đồ duy nhất), WebView2, ClosedXML.
 - IoT: MQTTnet + Mosquitto, OPCFoundation.NetStandard.Opc.Ua, NModbus, Microsoft.Data.Sqlite, Polly.
+- ERP (M8): RabbitMQ.Client **7.x** (API async) + RabbitMQ 4 (`docker compose --profile erp`), Testcontainers.RabbitMq.
 - Thêm package ngoài danh sách trên → hỏi trước.
 
 ## 4. Cấu trúc solution
@@ -42,6 +43,7 @@ src/MiniMes.BackOffice.Wpf   app văn phòng (View + Generic Host)
 src/MiniMes.Kiosk.Wpf        app trạm (+ chế độ --mode=linetv); appsettings có StationCode
 src/MiniMes.MachineSimulator giả lập máy MQTT / OPC UA server / Modbus slave   (tạo ở M4)
 src/MiniMes.EdgeGateway      Worker Service: OPC UA + Modbus → MQTT, SQLite outbox (tạo ở M4b)
+src/MiniMes.MockErp          console giả lập ERP: gửi lệnh sản xuất, ghi sổ confirmation/GI qua RabbitMQ, sổ SQLite (tạo ở M8)
 tests/MiniMes.UnitTests, tests/MiniMes.IntegrationTests
 ```
 
@@ -51,8 +53,8 @@ tests/MiniMes.UnitTests, tests/MiniMes.IntegrationTests
   - Infrastructure → Application
   - Api → Application, Infrastructure (Infrastructure chỉ để đăng ký DI)
   - Client.Core → Contracts; BackOffice.Wpf, Kiosk.Wpf → Client.Core (WPF không bao giờ thấy Domain/Application/Infrastructure → không thể nối DB)
-  - MachineSimulator, EdgeGateway → Contracts (chương trình riêng, chỉ chung hợp đồng MQTT với MES)
-  - UnitTests → Domain, Application, Client.Core, EdgeGateway (hàm thuần của gateway, spec M4b); IntegrationTests → Api, Infrastructure, EdgeGateway + MachineSimulator (test đầu-cuối M4b, tham chiếu bằng extern alias vì mỗi project có `Program` riêng)
+  - MachineSimulator, EdgeGateway, MockErp → Contracts (chương trình riêng, chỉ chung hợp đồng MQTT/ERP với MES)
+  - UnitTests → Domain, Application, Client.Core, EdgeGateway (hàm thuần của gateway, spec M4b), MockErp (sổ và quy tắc của ERP giả, spec M8); IntegrationTests → Api, Infrastructure, EdgeGateway + MachineSimulator (test đầu-cuối M4b, tham chiếu bằng extern alias vì mỗi project có `Program` riêng)
 - Giữ chiều phụ thuộc bằng `tests/MiniMes.UnitTests/Architecture/DependencyTests.cs`. Không tạo project `Common`/`Shared`; không thêm project ngoài danh sách trên khi chưa hỏi.
 - Khung `OpenMES.*` (net9.0, có RabbitMQ) là bản tạo trước khi chốt spec: xóa ở M0 bước 1, không sửa tiếp.
 

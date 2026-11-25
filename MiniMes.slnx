@@ -10,6 +10,7 @@
     <Project Path="src/MiniMes.Infrastructure/MiniMes.Infrastructure.csproj" />
     <Project Path="src/MiniMes.Kiosk.Wpf/MiniMes.Kiosk.Wpf.csproj" />
     <Project Path="src/MiniMes.MachineSimulator/MiniMes.MachineSimulator.csproj" />
+    <Project Path="src/MiniMes.MockErp/MiniMes.MockErp.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/MiniMes.IntegrationTests/MiniMes.IntegrationTests.csproj" />

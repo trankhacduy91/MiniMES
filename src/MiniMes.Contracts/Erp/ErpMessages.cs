@@ -126,7 +126,10 @@ public static class ErpErrorCodes
     public const string PeriodClosed = "PERIOD_CLOSED";
 }
 
-// Spec M8 2.1: exchanges, routing keys and queues. Declared by the receiving side at start-up (idempotent).
+// Spec M8 2.1: exchanges, routing keys and queues. Both programs declare all of it at start-up (idempotent), so a
+// message sent before the other side has ever run still has a queue to wait in: an exchange with no bound queue
+// drops what it receives. Both must declare each queue with the same arguments, or RabbitMQ refuses the second
+// declaration (PRECONDITION_FAILED): the arguments live here, in one place.
 public static class ErpTopology
 {
     public const string ErpExchange = "erp.out";           // MockErp publishes here
@@ -141,6 +144,24 @@ public static class ErpTopology
     public const string MesInboundDeadLetterQueue = "mes.erp-in.dlq";
     public const string MesAckQueue = "mes.erp-ack";
     public const string ErpInboundQueue = "erp.mes-in";
+
+    // Arguments of mes.erp-in: a message nacked without requeue goes to dlx -> mes.erp-in.dlq.
+    public static IDictionary<string, object?> MesInboundQueueArguments() => new Dictionary<string, object?>
+    {
+        ["x-dead-letter-exchange"] = DeadLetterExchange,
+        ["x-dead-letter-routing-key"] = MesInboundQueue,
+    };
+
+    // Every queue of the interface, with its exchange, routing key and arguments (null = none).
+    public static IReadOnlyList<(string Queue, string Exchange, string RoutingKey, IDictionary<string, object?>? Arguments)> Bindings =>
+    [
+        (MesInboundQueue, ErpExchange, OrderRoutingKey, MesInboundQueueArguments()),
+        (MesAckQueue, ErpExchange, AckRoutingKey, null),
+        (ErpInboundQueue, MesExchange, ErpRoutingKey, null),
+        (MesInboundDeadLetterQueue, DeadLetterExchange, MesInboundQueue, null),
+    ];
+
+    public static IReadOnlyList<string> Exchanges => [ErpExchange, MesExchange, DeadLetterExchange];
 }
 
 public static class ErpJson

@@ -22,6 +22,7 @@ jobs:
       - run: dotnet build src/MiniMes.Api -c Release
       - run: dotnet build src/MiniMes.MachineSimulator -c Release
       - run: dotnet build src/MiniMes.EdgeGateway -c Release
+      - run: dotnet build src/MiniMes.MockErp -c Release
       - run: dotnet test tests/MiniMes.UnitTests -c Release
 
   integration:
