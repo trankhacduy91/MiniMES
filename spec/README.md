@@ -16,6 +16,7 @@ Bộ tài liệu tự học đi kèm `spec.md` và `spec-v2.md`. Mọi file modu
 | 6 | [module-06-material-traceability.md](module-06-material-traceability.md) | IQC, lot, nạp vật tư, genealogy, truy xuất ngược/xuôi tới pallet | Mô hình đồ thị, recursive CTE, domain event | ~28 giờ |
 | 3b | [module-03b-packing.md](module-03b-packing.md) | Đóng gói serial → thùng → pallet, xuất hàng | Filtered unique index, cập nhật có điều kiện, trạng thái suy ra | ~10 giờ |
 | 7 | [module-07-quality.md](module-07-quality.md) | FAI, SPC (I-MR) thủ công và tự động từ máy, Cpk, NCR, Hold/Release | Thống kê, rule engine, control chart | ~33 giờ |
+| 8 (P2) | [module-08-erp-integration.md](module-08-erp-integration.md) | Lệnh sản xuất từ ERP, confirmation + goods issue lên ERP, Interface Monitor | RabbitMQ, Transactional Outbox, Inbox/idempotent consumer, ACK nghiệp vụ | ~20 giờ |
 
 Tổng ≈ 258 giờ cho các module trên (+10 giờ polish ≈ 268 giờ, khoảng 27 tuần ở nhịp 10 giờ/tuần). Thứ tự làm theo bảng (M3b sau M6). Mốc dừng an toàn và mức ưu tiên: xem [spec-v2.md](spec-v2.md) mục B4, B7.
 

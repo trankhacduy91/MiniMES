@@ -1,0 +1,507 @@
+# Module 8 — ERP Integration: lệnh sản xuất xuống, xác nhận sản lượng và tiêu hao lên
+
+> Module này nối MES với ERP (giả lập bằng `MockErp`). Chiều xuống, ERP gửi **production order**, MES tạo WO Draft. Chiều lên, khi WO Completed, MES gửi **production confirmation** (sản lượng đạt, phế phẩm) và **goods issue** (vật tư đã tiêu hao theo lot). Mọi message đi qua RabbitMQ. MES đảm bảo không mất, không trùng và không "nửa vời" bằng **Inbox / Transactional Outbox**. Lỗi interface hiện trên màn hình **Interface Monitor** để IT MES xử lý.
+> Sau khi xong bạn có: project `MiniMes.MockErp` (console, SQLite); bảng `InboxMessage`, `OutboxMessage`; consumer nhận lệnh từ ERP; outbox dispatcher có retry, backoff, publisher confirm; xử lý ACK/từ chối nghiệp vụ từ ERP; Interface Monitor (API + WPF); integration test bằng Testcontainers RabbitMQ chứng minh "tắt broker giữa chừng vẫn gửi đúng 1 lần".
+> Thời lượng ước tính: ~20 giờ (khoảng 11 buổi 1,5–2 giờ).
+> Module tiên quyết: M0 (audit, Testcontainers, Docker Compose), M1 (`Item.Uom`, `Line`), M2 (`WorkOrder`, `ExternalRef`, state machine), M3 (`ScanExecutor` gọi `TryAutoComplete`), M6 (`SerialComponent`: lot nào đã dùng bao nhiêu). Không phụ thuộc M3b, M7.
+>
+> **Mức ưu tiên:** P2, tùy chọn ([spec-v2](spec-v2.md) B4, B7: "M8 tùy chọn, làm sau"). Không nằm trong kịch bản demo B2. Mọi phần của module chạy sau cờ `Erp:Enabled` (mặc định `false`), nên tắt cờ thì hệ thống và bộ test hiện có không đổi gì.
+> Nguồn: [spec.md](spec.md) "Module 8 — ERP Integration"; spec v2 A2 #29, B4, B10 (không làm shipment/ASN).
+
+---
+
+## 0. Cần user duyệt trước khi code
+
+Module này thêm những thứ CLAUDE.md yêu cầu hỏi trước. Spec đề xuất như dưới; user duyệt xong mới làm bước 1, và cập nhật CLAUDE.md mục 3–4 theo.
+
+| # | Đề xuất | Lý do |
+| --- | --- | --- |
+| D1 | Package `RabbitMQ.Client` (7.x, Apache 2.0 / MPL) cho Infrastructure và MockErp | spec.md chốt RabbitMQ cho M8 ("chỉ thêm lại nếu làm M8") |
+| D2 | Package `Testcontainers.RabbitMq` cho IntegrationTests | Test thật với broker, như Mosquitto ở M4 |
+| D3 | Project mới `src/MiniMes.MockErp` (net10.0, console) → chỉ tham chiếu `Contracts` | Giống `MachineSimulator`: chương trình riêng, chỉ chung hợp đồng message với MES. Cập nhật `DependencyTests` |
+| D4 | Service `rabbitmq` (`rabbitmq:4-management`) trong `docker-compose.yml`, profile `erp` | Không bật thì `docker compose up` như cũ |
+| D5 | Bảng mới `InboxMessage`, `OutboxMessage`; filtered unique index trên `WorkOrder.ExternalRef` | Mục 2.2–2.4 |
+| D6 | Phạm vi message: `ProductionOrderReleased`, `ProductionOrderCancelled` (xuống); `ProductionConfirmation`, `GoodsIssue` (lên); `ErpAck` (ERP trả kết quả xử lý) | Đủ để kể chuyện interface hai chiều. Không làm item master, BOM từ ERP (M1 đã có import Excel), không sửa số lượng lệnh khi đang chạy |
+
+---
+
+## 1. Kiến thức nghiệp vụ MES
+
+### 1.1 Bức tranh tổng thể
+
+Theo ISA-95, ERP ở **Level 4** (kế hoạch, mua hàng, tồn kho theo giá trị, giá thành), MES ở **Level 3** (thực thi trên xưởng). Hai hệ trao đổi qua một **interface**:
+
+```
+              ERP (SAP, Oracle, Odoo...)                                MES
+ ┌───────────────────────────────────────┐            ┌───────────────────────────────────────┐
+ │ MRP tính nhu cầu → Production Order   │ ── (1) ──▶ │ WO Draft (ExternalRef = số lệnh ERP)  │
+ │   (PO 1000123: 200 PCB-A, Line 1)     │            │ Planner kiểm tra, Release, chạy       │
+ │                                       │            │                                       │
+ │ Confirmation: +197 đạt, 3 phế        │ ◀── (2) ── │ WO Completed: đếm từ ScanLog/Serial    │
+ │ Goods Receipt thành phẩm (mvt 101)    │            │                                       │
+ │ Goods Issue NVL theo lot (mvt 261)    │ ◀── (3) ── │ Tiêu hao từ SerialComponent (M6)       │
+ │ Giá thành lệnh, tồn kho, kế toán      │            │                                       │
+ └───────────────────────────────────────┘            └───────────────────────────────────────┘
+```
+
+- **(1) Chiều xuống:** ERP biết *làm cái gì, bao nhiêu, khi nào* (từ đơn hàng và MRP). MES không tự nghĩ ra kế hoạch tổng; nó nhận lệnh rồi chia ra line, ca, serial.
+- **(2), (3) Chiều lên:** ERP cần biết *đã làm được bao nhiêu và tốn những gì* để cập nhật tồn kho thành phẩm, trừ tồn NVL, tính giá thành. ERP không biết từng serial; nó chỉ cần số tổng theo lệnh (và lot nếu NVL quản lý theo lot).
+
+**Vì sao nhà máy cần.** Không có interface thì kế toán kho nhập tay số liệu cuối ca từ báo cáo MES vào SAP: chậm 1 ngày, sai số, và tồn kho trên ERP không khớp với thực tế (thiếu NVL trên hệ thống trong khi kho vẫn còn, hoặc ngược lại).
+
+**Ai dùng.** Không ai "dùng" interface trực tiếp. Người liên quan: Planner (thấy WO từ ERP xuất hiện), kế toán kho/PP key user phía ERP (thấy confirmation), và **IT MES**: người theo dõi interface và xử lý khi message lỗi. Ở KCN, xử lý lỗi interface MES–ERP là việc hằng ngày của vị trí IT MES (spec.md M8).
+
+### 1.2 Khái niệm & thuật ngữ
+
+| Khái niệm | Nghĩa | Ví dụ trong dự án |
+| --- | --- | --- |
+| **Production order (lệnh sản xuất ERP)** | Lệnh do ERP tạo: item, số lượng, ngày, nơi sản xuất | `PO 1000123`, 200 `PCB-A`, line `L1` |
+| **ExternalRef** | Số lệnh ERP lưu trên WO của MES để đối chiếu hai bên | `WorkOrder.ExternalRef = "1000123"` (cột có từ M2) |
+| **Confirmation (xác nhận sản lượng)** | MES báo ERP số lượng đạt (yield) và phế (scrap) của lệnh | Yield 197, Scrap 3, `Final = true` |
+| **Goods Receipt (GR, nhập kho thành phẩm)** | ERP tăng tồn thành phẩm. Trong SAP là movement type **101** | MockErp tự GR khi nhận confirmation (như SAP cấu hình auto-GR) |
+| **Goods Issue (GI, xuất NVL cho lệnh)** | ERP trừ tồn NVL đã dùng cho lệnh. SAP: movement type **261** | `RES-10K` lot `L2611...` 400 pcs |
+| **Backflush** | Trừ NVL **tự động theo định mức BOM** khi báo sản lượng, thay vì ghi từng lần xuất | Dự án gửi **số thực tế** từ `SerialComponent`, không phải định mức × số lượng (mục 1.4 I8) |
+| **Message / interface** | Một gói dữ liệu đi giữa hai hệ, có loại, phiên bản, ID | `ProductionConfirmation` v1, `MessageId = guid` |
+| **ACK nghiệp vụ** | Bên nhận báo đã **xử lý** xong (được chấp nhận hay bị từ chối, vì sao) | `ErpAck { Result = Rejected, Code = PERIOD_CLOSED }` |
+| **Idempotent receiver** | Nhận cùng một message 2 lần mà kết quả như nhận 1 lần | Inbox có `MessageId` unique |
+| **Transactional Outbox** | Ghi message cần gửi vào bảng trong **cùng transaction** với thay đổi nghiệp vụ; một worker gửi sau | WO Completed + `OutboxMessage` cùng commit |
+| **Dead letter (DLQ)** | Hàng đợi chứa message không xử lý được sau nhiều lần thử | `mes.erp-in.dlq` |
+| **Posting period (kỳ kế toán)** | ERP chỉ cho ghi nhận vào kỳ đang mở; kỳ đã khóa thì từ chối | MockErp lệnh `period close` để tạo lỗi nghiệp vụ |
+
+**Interface ngoài đời đi bằng gì.** Ít khi là RabbitMQ. Bạn sẽ gặp:
+
+| Cách | Mô tả | Hay gặp ở |
+| --- | --- | --- |
+| **Bảng trung gian (interface table)** | Hai bên cùng đọc/ghi một bảng trong DB, cột cờ `IF_FLAG` = `N` (mới) / `Y` (đã xử lý) / `E` (lỗi) | Nhà máy Hàn/Nhật ở VN, hệ MES tự phát triển. Rất phổ biến |
+| **File CSV/XML qua thư mục chia sẻ/FTP** | Một bên thả file, bên kia quét thư mục | Hệ cũ, ERP nhỏ |
+| **SAP IDoc / RFC / BAPI** | Chuẩn của SAP: IDoc `LOIPRO` (production order), `MATMAS` (material); BAPI `BAPI_PRODORDCONF_CREATE_TT` (confirmation), `BAPI_GOODSMVT_CREATE` (goods movement) | Nhà máy dùng SAP |
+| **Middleware / message queue** | SAP PI/PO, SAP Integration Suite, MuleSoft, RabbitMQ, Kafka | Tập đoàn lớn, nhiều hệ |
+| **REST / OData** | ERP đời mới (S/4HANA Cloud, Odoo) | Dự án mới |
+
+Dự án chọn **RabbitMQ** (spec.md M8). Khi phỏng vấn, điều quan trọng không phải là công cụ mà là 5 vấn đề chung của **mọi** cách: định dạng/hợp đồng dữ liệu, không mất, không trùng, xử lý lỗi nghiệp vụ, giám sát. Bảng trung gian chỉ là "queue làm bằng bảng SQL" với cùng 5 vấn đề đó (mục 4).
+
+### 1.3 Một ngày ở xưởng
+
+Nhân vật: **Lan** (Planner), **Duy** (IT MES), **chị Thảo** (key user PP/MM phía ERP), **Tuấn** (Supervisor).
+
+**07:30.** MRP chạy đêm qua tạo 3 lệnh trên ERP. Chị Thảo release lệnh `1000123` (200 `PCB-A`, line `L1`) và `1000124` (150 `PCB-B`, line `L1`). ERP gửi 2 message `ProductionOrderReleased`.
+
+**07:31.** MES nhận lệnh `1000123`: item `PCB-A` có, UoM `PCS` khớp, line `L1` có → tạo `WO-2611-00061` ở trạng thái Draft, `ExternalRef = 1000123`. Lan thấy WO mới trong danh sách, kiểm tra rồi Release như M2.
+
+**07:31.** Lệnh `1000124` bị từ chối: `PCB-B` đã có trên ERP nhưng **chưa có trong master data của MES** (`ITEM_NOT_FOUND`). Không có WO nửa vời nào được tạo; ERP nhận ACK `Rejected`. Interface Monitor hiện 1 dòng đỏ.
+
+**08:15.** Duy mở Interface Monitor, đọc payload và lỗi, gọi kỹ sư công nghệ import master data `PCB-B` (M1). 09:00 có item, Duy bấm **Reprocess**: MES xử lý lại đúng message cũ, tạo WO. Không cần ERP gửi lại.
+
+**10:00.** Do mạng chập chờn, ERP gửi lại lệnh `1000123` lần nữa (cùng `MessageId`). MES thấy `MessageId` đã có trong Inbox → bỏ qua. Không có WO thứ hai.
+
+**15:40.** `WO-2611-00061` Completed: 197 đạt, 3 phế (scrap ở Repair). Trong **cùng transaction** chuyển trạng thái, MES ghi 2 dòng Outbox: `ProductionConfirmation` (197/3) và `GoodsIssue` (tiêu hao thực tế theo item và lot).
+
+**15:40–15:55.** RabbitMQ đang được bảo trì (restart). Dispatcher thử gửi, thất bại, đợi 5 s, 10 s, 20 s, ... Message vẫn nằm an toàn trong DB. 15:55 broker lên lại, message được gửi, ERP xử lý, ACK `Accepted`. Tồn thành phẩm trên ERP +197.
+
+**Ngày 1 tháng sau, 00:20.** Ca đêm hoàn thành 1 WO, nhưng kế toán đã **khóa kỳ** tháng trước lúc 00:00. ERP trả ACK `Rejected: PERIOD_CLOSED`. Dòng đỏ trong Monitor. Sáng ra Duy báo chị Thảo, kỳ được mở tạm, Duy bấm **Resend**. Lần này `Accepted`.
+
+**Cuối ngày.** Duy mở tab **Reconciliation**: "WO Completed nhưng confirmation chưa được ERP chấp nhận" = 0 dòng. Hai hệ khớp.
+
+### 1.4 Quy tắc nghiệp vụ & lý do tồn tại
+
+| # | Quy tắc | Lý do |
+| --- | --- | --- |
+| I1 | Mỗi message có `MessageId` (GUID) do **bên gửi** sinh, không đổi khi gửi lại | Bên nhận dựa vào nó để khử trùng; sinh mới mỗi lần gửi lại thì khử trùng vô dụng |
+| I2 | MES nhận cùng `MessageId` lần thứ hai → bỏ qua, ACK với broker, không làm gì thêm (Inbox unique) | Broker và ERP đều có thể gửi lại (at-least-once) |
+| I3 | Một số lệnh ERP chỉ tạo **tối đa một WO đang hiệu lực** (unique có lọc trên `ExternalRef`, bỏ qua WO `Cancelled`) | Lớp bảo vệ thứ hai: ERP gửi lại cùng lệnh với `MessageId` mới (lỗi phía ERP) vẫn không sinh WO trùng |
+| I4 | Lệnh từ ERP được kiểm tra **toàn bộ** trước khi tạo WO: item tồn tại và active, có BOM/routing approved, UoM khớp `Item.Uom`, line tồn tại, số lượng > 0, ngày hợp lệ. Sai một điểm → không tạo gì, lưu lỗi | "Không tạo WO nửa vời" (spec.md). Cùng tinh thần import Excel M1 |
+| I5 | WO tạo từ ERP luôn ở **Draft**; Planner vẫn là người Release | MES chịu trách nhiệm thực thi: kiểm tra vật tư, line trước khi chạy. ERP không được ép line chạy |
+| I6 | Lỗi **nghiệp vụ** (dữ liệu sai) không retry tự động: lưu `Failed`, chờ người sửa rồi Reprocess. Lỗi **kỹ thuật** (DB, mạng) thì retry có backoff | Retry lỗi dữ liệu 100 lần vẫn lỗi, chỉ làm đầy log và chặn hàng đợi |
+| I7 | `ProductionOrderCancelled`: hủy WO nếu WO còn hủy được (rule R7 của M2: chưa có sản lượng). Không hủy được → từ chối, báo lại ERP bằng ACK `Rejected` | ERP không được xóa dữ liệu thực thi đã xảy ra ở xưởng |
+| I8 | Confirmation và Goods Issue được ghi vào Outbox **trong cùng transaction** với việc WO chuyển sang `Completed` (tự động hoặc bằng tay) | Không bao giờ có "WO Completed mà quên báo ERP", hay "đã báo ERP mà WO rollback" |
+| I9 | Số liệu gửi lên là **số thực tế**: Yield = `QtyGoodLastStep`, Scrap = số serial `Scrapped` của WO, GI = tổng `SerialComponent.Qty` theo (item, lot) | ERP cần tồn kho thật. Backflush theo định mức sẽ lệch khi có rework, thay linh kiện ở Repair |
+| I10 | Mỗi WO chỉ có đúng **một** confirmation final và một goods issue (khóa nghiệp vụ `(MessageType, WoNo)` unique trong Outbox) | Bấm Complete hai lần, hay retry handler, không sinh 2 confirmation |
+| I11 | Message cùng một WO đi **theo thứ tự**: GI trước confirmation; message sau không gửi khi message trước của cùng WO chưa gửi được | ERP trừ NVL trước khi nhập thành phẩm (giá thành đúng); tránh confirmation đến khi GI còn kẹt |
+| I12 | ERP trả ACK nghiệp vụ. Outbox phân biệt `Sent` (broker đã nhận) và `Acknowledged`/`Rejected` (ERP đã xử lý) | "Gửi được" không có nghĩa là "ERP đã ghi sổ". Chỉ `Acknowledged` mới là xong |
+| I13 | Sau `MaxAttempts` lần gửi thất bại → `Failed`, cần người xử lý. Message chờ quá 15 phút → cảnh báo trên Monitor | Lỗi interface phải được nhìn thấy trước khi kế toán phát hiện cuối tháng |
+| I14 | Reprocess, Resend, "Mark resolved" chỉ Admin; có lý do; ghi audit | Can thiệp tay vào interface là thao tác nhạy cảm |
+
+### 1.5 Sai lầm/sự cố thường gặp ngoài đời
+
+| Sự cố | Hậu quả | Cách module phòng |
+| --- | --- | --- |
+| Gọi API ERP ngay trong transaction hoàn thành WO | ERP chậm → khóa DB lâu; ERP lỗi → WO không complete được, line đứng | Outbox (I8): transaction chỉ ghi DB, gửi sau |
+| Commit WO rồi mới gửi message (không outbox) | Process chết giữa hai bước → mất confirmation vĩnh viễn, tồn kho ERP lệch | Outbox + dispatcher quét lại sau restart |
+| Gửi lại mà không có ID | ERP nhập kho thành phẩm 2 lần | I1, I2 ở cả hai phía |
+| Mã vật tư chưa có ở MES / UoM khác (`EA` vs `PCS`, `KG` vs `G`) | WO sai hoặc không tạo được | I4: kiểm tra trước, lưu lỗi rõ ràng, Reprocess |
+| Một message lỗi kẹt đầu hàng đợi, chặn tất cả phía sau (poison message) | Interface "chết" cả ngày | Lỗi nghiệp vụ: ACK broker + lưu `Failed`; lỗi lạ lặp lại: DLQ |
+| Khóa kỳ kế toán lúc nửa đêm | Confirmation ca đêm bị từ chối, không ai biết | ACK nghiệp vụ (I12) + Monitor + cảnh báo (I13) |
+| Backflush theo định mức trong khi thực tế thay linh kiện ở Repair | Tồn NVL trên ERP âm/dư | I9 gửi số thực tế |
+| Không ai theo dõi interface | Phát hiện lệch khi kiểm kê cuối tháng, truy lại cực khổ | Monitor, tuổi message cũ nhất, Reconciliation |
+
+### 1.6 Bảng thuật ngữ
+
+| English | Tiếng Việt | 日本語 | Giải thích ngắn |
+| --- | --- | --- | --- |
+| ERP interface | Giao tiếp MES–ERP | ERP連携 (れんけい) / インターフェース | Kênh trao đổi dữ liệu giữa hai hệ |
+| Production order | Lệnh sản xuất | 製造指図 (せいぞうさしず) | Lệnh do ERP tạo |
+| Confirmation | Xác nhận sản lượng | 実績報告 (じっせきほうこく) | Báo số đạt/phế về ERP |
+| Goods receipt | Nhập kho | 入庫 (にゅうこ) | Tăng tồn kho |
+| Goods issue | Xuất kho | 出庫 (しゅっこ) / 払出 (はらいだし) | Trừ tồn NVL cho lệnh |
+| Backflush | Trừ lùi theo định mức | バックフラッシュ | Trừ NVL tự động theo BOM |
+| Posting period | Kỳ kế toán | 会計期間 / 締め (しめ) | Kỳ được phép ghi sổ |
+| Reconciliation | Đối soát | 突合 (とつごう) | So số liệu hai hệ |
+| Retry / Resend | Gửi lại | 再送 (さいそう) | Gửi lại message lỗi |
+
+---
+
+## 2. Kiến thức lập trình
+
+### 2.1 Hợp đồng message (Contracts) và RabbitMQ
+
+**Envelope chung.** Mọi message có phần đầu giống nhau, phần thân theo loại:
+
+```csharp
+// MiniMes.Contracts/Erp/ErpMessages.cs
+public sealed record ErpEnvelope(
+    Guid MessageId,            // I1: bên gửi sinh, giữ nguyên khi gửi lại
+    string MessageType,        // "ProductionOrderReleased", ...
+    int SchemaVersion,         // 1; tăng khi đổi hợp đồng không tương thích
+    DateTime OccurredAtUtc,
+    string Source,             // "MockErp" | "MiniMes"
+    JsonElement Payload);
+
+public sealed record ProductionOrderReleased(string ErpOrderNo, string ItemCode, decimal Qty, string Uom,
+    string LineCode, DateTime PlannedStartUtc, DateTime PlannedEndUtc, int Priority);
+public sealed record ProductionOrderCancelled(string ErpOrderNo, string Reason);
+public sealed record ProductionConfirmation(string ErpOrderNo, string WoNo, int YieldQty, int ScrapQty,
+    bool Final, DateTime ConfirmedAtUtc);
+public sealed record GoodsIssue(string ErpOrderNo, string WoNo, IReadOnlyList<GoodsIssueLine> Lines);
+public sealed record GoodsIssueLine(string ItemCode, string LotNo, decimal Qty, string Uom);
+public sealed record ErpAck(Guid OriginalMessageId, string Result /* Accepted | Rejected */, string? Code, string? Text);
+```
+
+`Qty` trong `ProductionOrderReleased` là `decimal` vì ERP gửi số thập phân; MES kiểm tra là số nguyên dương (WO đếm theo serial). Ví dụ JSON của từng loại lưu ở `docs/erp-interface.md` (tài liệu interface, mục bước 1): ngoài đời đây là "interface specification" mà hai đội ký với nhau.
+
+**RabbitMQ trong 5 câu.** Producer gửi vào **exchange**; exchange chuyển tới **queue** theo **routing key** và **binding**; consumer đọc từ queue và **ack** từng message; message chưa ack khi consumer chết sẽ được giao lại (at-least-once); queue có thể khai báo **dead-letter exchange** để message bị `nack` không requeue đi vào DLQ.
+
+Topology của dự án (khai báo bởi bên **nhận**, idempotent, chạy lúc khởi động):
+
+```
+MockErp ──publish──▶ exchange "erp.out" (direct) ──"order"──▶ queue "mes.erp-in"  ──▶ MES ErpInboundConsumer
+                                                 ──"ack"────▶ queue "mes.erp-ack" ──▶ MES ErpAckConsumer
+MES     ──publish──▶ exchange "mes.out" (direct) ──"erp"────▶ queue "erp.mes-in"  ──▶ MockErp
+                     dead letter: "mes.erp-in" → exchange "dlx" → queue "mes.erp-in.dlq"
+```
+
+Queue `durable`, message `persistent` (DeliveryMode 2): broker restart không mất message đã nhận.
+
+**RabbitMQ.Client 7.x là API async** (`CreateConnectionAsync`, `CreateChannelAsync`, `BasicPublishAsync`, `AsyncEventingBasicConsumer`). Nhiều bài trên mạng viết cho 6.x (đồng bộ `IModel`). Đối chiếu tài liệu đúng phiên bản; snippet dưới chưa biên dịch.
+
+```csharp
+// Publisher confirm: BasicPublishAsync chỉ hoàn thành khi broker đã nhận (và ghi xuống đĩa với message persistent)
+var options = new CreateChannelOptions(publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true);
+await using var ch = await conn.CreateChannelAsync(options, ct);
+var props = new BasicProperties { MessageId = msg.MessageId.ToString(), Persistent = true, ContentType = "application/json", Type = msg.MessageType };
+await ch.BasicPublishAsync("mes.out", "erp", mandatory: true, props, body, ct);   // ném lỗi nếu broker nack
+```
+
+**Bẫy.** (1) Không có publisher confirm thì `BasicPublish` "thành công" chỉ có nghĩa là đã ghi vào socket; broker chết lúc đó là mất message. (2) `autoAck: true` ở consumer = broker coi như đã giao ngay khi gửi đi; consumer chết giữa chừng là mất. Luôn dùng manual ack **sau khi commit DB**. (3) Một `IChannel` không dùng chung giữa nhiều thread đồng thời; connection thì dùng chung được.
+
+### 2.2 Chiều xuống: Inbox + idempotent consumer
+
+**Vấn đề.** RabbitMQ giao **ít nhất một lần**: consumer commit DB xong nhưng chết trước khi `BasicAck` → message được giao lại. ERP cũng có thể gửi lại. Cần nhận 2 lần mà kết quả như 1 lần.
+
+**Giải pháp.** Bảng `InboxMessage` với `MessageId` là khóa chính. Consumer làm **trong một transaction**: insert dòng inbox + xử lý nghiệp vụ, commit, rồi mới ack broker.
+
+| Entity | Cột | Ghi chú |
+| --- | --- | --- |
+| `InboxMessage` | MessageId (PK, `uniqueidentifier`), MessageType, PayloadJson (`nvarchar(max)`), ReceivedAt, Status (`Processed`/`Failed`/`Ignored`), ErrorCode, ErrorText, Attempts, ProcessedAt, ResultRef (WoNo tạo ra), ResolvedBy, ResolveReason | Insert-only cho phần nhận; Reprocess cập nhật Status |
+
+```csharp
+// MiniMes.Application/Integration/ImportProductionOrder.cs (rút gọn)
+public async Task<InboundResult> Handle(ImportProductionOrderCommand cmd, CancellationToken ct)
+{
+    await using var tx = await _db.Database.BeginTransactionAsync(ct);
+    var inbox = InboxMessage.Receive(cmd.Envelope, _time.GetUtcNow().UtcDateTime);
+    _db.InboxMessages.Add(inbox);
+    try { await _db.SaveChangesAsync(ct); }                       // PK trùng → message đã nhận rồi (I2)
+    catch (DbUpdateException e) when (e.IsUniqueViolation()) { return InboundResult.Duplicate; }
+
+    var order = cmd.Envelope.Payload.Deserialize<ProductionOrderReleased>()!;
+    var errors = await _validator.ValidateAsync(order, ct);         // I4: item, UoM, BOM/routing, line, qty, ngày
+    if (errors.Count > 0)
+    {
+        inbox.Fail(errors[0].Code, string.Join("; ", errors.Select(e => e.Text)));   // I6: lỗi dữ liệu, không retry
+        await _db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        return InboundResult.Rejected(errors);                     // consumer vẫn ack broker; ACK Rejected gửi về ERP qua outbox
+    }
+
+    var wo = await _workOrders.CreateDraftFromErpAsync(order, ct);   // dùng lại logic tạo WO của M2 + ExternalRef
+    inbox.Done(wo.WoNo, _time.GetUtcNow().UtcDateTime);
+    await _db.SaveChangesAsync(ct);                                // unique ExternalRef (I3) → 409, coi như Duplicate nghiệp vụ
+    await tx.CommitAsync(ct);
+    return InboundResult.Created(wo.WoNo);
+}
+```
+
+Phân loại kết quả ở consumer (Infrastructure):
+
+| Kết quả | Hành động với broker | Ghi chú |
+| --- | --- | --- |
+| Created, Duplicate, Rejected (lỗi dữ liệu) | `BasicAck` | Đã có dấu vết trong DB; không cần broker giữ nữa |
+| Payload không đọc được (JSON hỏng, thiếu `MessageId`) | `BasicNack(requeue: false)` → DLQ | Không lưu được vào Inbox vì không có khóa; DLQ là nơi duy nhất còn giữ nó |
+| Lỗi kỹ thuật (DB timeout, deadlock) | Không ack; retry trong process với backoff (Polly, 3 lần) rồi `BasicNack(requeue: true)` | Message quay lại hàng đợi; Inbox chưa có dòng vì transaction đã rollback |
+
+**ExternalRef unique có lọc** (giống filtered index M3b mục 2.1):
+
+```csharp
+b.HasIndex(x => x.ExternalRef).IsUnique()
+ .HasFilter("[ExternalRef] IS NOT NULL AND [Status] <> 'Cancelled'");
+```
+
+**Bẫy.** (1) Ack broker **trước** khi commit DB → DB lỗi là mất lệnh. (2) Kiểm tra trùng bằng `AnyAsync(MessageId)` rồi mới insert → hai consumer cùng lúc đều thấy "chưa có". Để DB chặn bằng PK (cùng ý "unique index, không lock trong bộ nhớ" của CLAUDE.md). (3) `prefetchCount` mặc định không giới hạn → consumer kéo cả nghìn message vào RAM; đặt `BasicQos(prefetchCount: 10)`.
+
+### 2.3 Chiều lên: Transactional Outbox
+
+**Vấn đề "dual write".** WO Completed cần (a) ghi DB và (b) gửi message. Không có transaction nào bao trùm cả SQL Server lẫn RabbitMQ. Gửi trước rồi commit: commit lỗi → ERP nhận confirmation của WO chưa xong. Commit trước rồi gửi: process chết giữa hai bước → mất message.
+
+**Giải pháp.** Chỉ ghi DB: thay đổi nghiệp vụ + dòng `OutboxMessage`, **cùng transaction**. Một worker khác đọc Outbox và gửi.
+
+| Entity | Cột | Ghi chú |
+| --- | --- | --- |
+| `OutboxMessage` | Id (`bigint` identity, thứ tự gửi), MessageId (`uniqueidentifier`, unique), MessageType, AggregateKey (WoNo), PayloadJson, Status (`Pending`/`Sent`/`Acknowledged`/`Rejected`/`Failed`), Attempts, NextAttemptAt, LastError, CreatedAt, SentAt, AckAt, AckCode, AckText, ResolvedBy, ResolveReason | Unique `(MessageType, AggregateKey)` cho I10 |
+
+**Khi nào ghi.** Có 2 chỗ WO thành `Completed`: `ScanExecutor` (tự động khi đủ sản lượng, `TryAutoComplete`) và `CompleteWorkOrder` (Supervisor bấm tay). Thay vì sửa cả hai, phát một MediatR notification `WorkOrderCompleted(WoId)` ở cả hai chỗ, **trong transaction đang mở** (cùng khuôn `SerialScannedOk` → `RecordConsumptionHandler` của M6). Handler `EnqueueErpMessages`:
+
+```csharp
+public async Task Handle(WorkOrderCompleted e, CancellationToken ct)
+{
+    if (!_options.Value.Enabled) return;                               // Erp:Enabled = false → không làm gì
+    var wo = await _db.WorkOrders.AsNoTracking().SingleAsync(w => w.Id == e.WoId, ct);
+    if (wo.ExternalRef is null) return;                                // WO tạo tay trong MES: ERP không biết lệnh này
+
+    var gi = await BuildGoodsIssueAsync(wo, ct);                       // SUM(SerialComponent.Qty) GROUP BY ItemId, LotId (I9)
+    var conf = new ProductionConfirmation(wo.ExternalRef, wo.WoNo, e.QtyGood, await ScrapCountAsync(wo.Id, ct), Final: true, _now);
+    _db.OutboxMessages.Add(OutboxMessage.Create("GoodsIssue", wo.WoNo, gi, _now));          // Id nhỏ hơn → gửi trước (I11)
+    _db.OutboxMessages.Add(OutboxMessage.Create("ProductionConfirmation", wo.WoNo, conf, _now));
+    // không SaveChanges ở đây: transaction của người gọi lưu tất cả, hoặc không lưu gì
+}
+```
+
+**Bẫy.** (1) Handler mở transaction riêng hoặc tự `SaveChanges` sau commit → mất tính nguyên tử. (2) Dùng `QtyGood` đọc lại từ entity đã load: bộ đếm được cập nhật bằng SQL (M3), entity có thể cũ. Truyền số vừa ghi qua notification, như `TryAutoComplete(qtyGoodLastStep)` đang làm. (3) WO tạo tay (`ExternalRef = null`) không gửi gì: ERP không có lệnh tương ứng để nhận confirmation.
+
+### 2.4 Outbox dispatcher: retry, backoff, thứ tự, ACK nghiệp vụ
+
+`OutboxDispatcher` là `BackgroundService` với `PeriodicTimer` (2 s), dùng `TimeProvider` để test bằng `FakeTimeProvider`.
+
+```
+mỗi tick:
+  batch = 20 dòng Status = Pending AND NextAttemptAt <= now, ORDER BY Id
+          bỏ dòng có dòng Pending/Failed khác cùng AggregateKey với Id nhỏ hơn      (I11)
+  với từng dòng:
+     BasicPublishAsync(..., MessageId) có publisher confirm
+       ok   → Status = Sent, SentAt = now
+       lỗi  → Attempts++, LastError, NextAttemptAt = now + Backoff(Attempts)
+              Attempts >= MaxAttempts (10) → Status = Failed                          (I13)
+```
+
+`Backoff` là **hàm thuần** trong Domain, unit test bảng: 5 s, 10 s, 20 s, 40 s… tối đa 10 phút, cộng jitter ±20% (jitter lấy từ tham số để test được). Vì sao lưu `NextAttemptAt` trong DB thay vì chỉ dùng Polly: restart API không làm mất lịch retry, và Monitor thấy được "lần thử tiếp theo lúc nào". Polly vẫn dùng cho **kết nối** RabbitMQ (reconnect), giống M4b.
+
+**At-least-once, hiệu ứng exactly-once.** Publish thành công nhưng API chết trước khi ghi `Sent` → lần sau gửi lại cùng `MessageId`. MockErp khử trùng bằng `MessageId` (bảng processed của nó) → ERP chỉ ghi sổ một lần. Đây là câu trả lời chuẩn cho "làm sao không gửi trùng": **không thể đảm bảo gửi đúng 1 lần qua mạng; đảm bảo gửi ít nhất 1 lần + bên nhận idempotent**.
+
+**ACK nghiệp vụ.** `ErpAckConsumer` nhận `ErpAck` → tìm `OutboxMessage` theo `OriginalMessageId` → `Acknowledged` hoặc `Rejected(Code, Text)`. Quy tắc phía MockErp: chỉ lưu `MessageId` vào bảng "đã xử lý" khi **chấp nhận**; bị từ chối thì không lưu, nên Resend cùng `MessageId` sau khi sửa (mở kỳ) sẽ được xử lý lại. MES cũng gửi `ErpAck` cho lệnh xuống bị từ chối (I7, I4), đi qua chính Outbox (`AggregateKey = ErpOrderNo`).
+
+**Trạng thái Outbox (state machine trong Domain):**
+
+```
+Pending ──publish ok──▶ Sent ──ack Accepted──▶ Acknowledged
+   │  ▲                   └──ack Rejected──▶ Rejected ──Resend──▶ Pending
+   │  └──── Resend ───────────────────────────────────────────┐
+   └──hết lần thử──▶ Failed ──Resend──▶ Pending                │
+                     Failed/Rejected ──MarkResolved(lý do)──▶ (giữ trạng thái, ghi ResolvedBy)
+```
+
+**Bẫy.** (1) Một message lỗi mãi (`Failed`) mà dispatcher vẫn gửi các message sau của **cùng WO** → ERP nhận confirmation khi GI chưa có (I11). (2) Query batch không có index → quét cả bảng mỗi 2 giây. Index `(Status, NextAttemptAt) INCLUDE (AggregateKey)` có lọc `WHERE Status = 'Pending'`. (3) Chạy 2 instance API → 2 dispatcher gửi trùng (vẫn an toàn nhờ idempotent receiver, nhưng phí). Dự án chạy một instance; nếu cần, "claim" dòng bằng `UPDATE TOP (20) ... WITH (UPDLOCK, READPAST) OUTPUT inserted.*`, ghi ở mục 4.
+
+### 2.5 MockErp
+
+Console app như `MachineSimulator`: đọc lệnh từ bàn phím, lưu trạng thái trong SQLite (`mockerp.db`) để restart không quên.
+
+| Lệnh | Việc |
+| --- | --- |
+| `order PCB-A 200 L1 [PCS]` | Tạo production order (số `1000xxx`), publish `ProductionOrderReleased` |
+| `cancel 1000123` | Publish `ProductionOrderCancelled` |
+| `resend 1000123` | Gửi lại message cũ **cùng MessageId** (test I2) |
+| `resend-new 1000123` | Gửi lại **MessageId mới** (giả lập ERP lỗi, test I3) |
+| `period close` / `period open` | Khóa/mở kỳ: confirmation/GI đến khi khóa → ACK `Rejected PERIOD_CLOSED` |
+| `orders`, `stock` | Xem lệnh (Released/Confirmed), tồn kho thành phẩm và NVL (đổi theo GR/GI) |
+
+Bảng SQLite: `Orders`, `ProcessedMessages(MessageId PK)`, `Stock(ItemCode, LotNo, Qty)`. Xử lý một message đến = 1 transaction SQLite: kiểm tra `ProcessedMessages` → nếu có thì gửi lại ACK `Accepted` (ACK cũ có thể đã mất) và dừng; nếu chưa → ghi sổ + insert `ProcessedMessages` → commit → ack broker → publish `ErpAck`.
+
+### 2.6 Interface Monitor và đối soát
+
+API (`IntegrationController`, Admin; Planner, Supervisor chỉ đọc):
+
+| Endpoint | Việc |
+| --- | --- |
+| `GET /api/integration/inbox?status=&from=&to=` | Danh sách message nhận, lọc theo trạng thái |
+| `GET /api/integration/outbox?status=&woNo=` | Danh sách message gửi |
+| `GET /api/integration/messages/{messageId}` | Chi tiết + payload JSON |
+| `POST /api/integration/inbox/{messageId}/reprocess` | Xử lý lại message `Failed` từ payload đã lưu (I6, I14) |
+| `POST /api/integration/outbox/{messageId}/resend` | `Failed`/`Rejected` → `Pending`, `Attempts = 0` (I14) |
+| `POST /api/integration/messages/{messageId}/resolve` | Đánh dấu đã xử lý ngoài hệ thống (ví dụ key user nhập tay trên ERP), bắt buộc lý do |
+| `GET /api/integration/health` | Số `Pending`, `Failed`, `Rejected`; tuổi message Pending cũ nhất; trạng thái kết nối broker |
+| `GET /api/integration/reconciliation?from=&to=` | WO có `ExternalRef`, đã Completed, mà confirmation chưa `Acknowledged` |
+
+WPF BackOffice: màn hình `InterfaceMonitorView` với 3 tab (Inbound, Outbound, Reconciliation), dòng tô màu theo trạng thái, panel bên phải hiện payload JSON (định dạng đẹp), các nút theo quyền. Thanh trên cùng hiện health; tuổi Pending cũ nhất > 15 phút → nền cam (I13). Tự làm mới bằng SignalR event `IntegrationChanged` (dùng hub có sẵn của M4) hoặc nút Refresh; chọn SignalR nếu hub cho phép thêm event gọn.
+
+### Sơ đồ luồng dữ liệu của module
+
+```
+MockErp (console)        RabbitMQ                  MES API (Infrastructure → Application)                    SQL Server
+-----------------   --------------------   --------------------------------------------------------   --------------------
+order PCB-A 200 ──▶ erp.out → mes.erp-in ─▶ ErpInboundConsumer ─▶ ImportProductionOrder
+                                            BEGIN TRAN: INSERT Inbox (PK MessageId) ─────────────────▶ InboxMessage
+                                                        validate (I4) → WO Draft + ExternalRef ──────▶ WorkOrder
+                                            COMMIT → BasicAck
+                                                         ... Planner Release, line chạy (M2–M6) ...
+                                            ScanExecutor: TryAutoComplete → WorkOrderCompleted
+                                              (cùng TRAN) EnqueueErpMessages: GI + Confirmation ─────▶ OutboxMessage
+                                            OutboxDispatcher (2 s): Pending → publish (confirm) → Sent
+stock +197      ◀── erp.mes-in ◀── mes.out ◀┘
+ProcessedMessages
+ErpAck ─────────▶ erp.out → mes.erp-ack ──▶ ErpAckConsumer → Acknowledged / Rejected ─────────────────▶ OutboxMessage
+                                            Interface Monitor (WPF) ◀── /api/integration/* ◀─────────── đọc
+```
+
+---
+
+## 3. Kế hoạch thực hiện
+
+Tổng khoảng 20 giờ. Làm sau khi user duyệt mục 0. Commit sau mỗi bước.
+
+- [ ] **Bước 1 — Hạ tầng RabbitMQ và hợp đồng message (1,5 giờ)**
+  - Việc cần làm: service `rabbitmq` (`rabbitmq:4-management`, cổng 5672/15672, healthcheck `rabbitmq-diagnostics -q ping`, user/mật khẩu trong `.env`) profile `erp`; record trong `Contracts/Erp/`; `docs/erp-interface.md`: bảng trường, kiểu, bắt buộc, ví dụ JSON 5 loại message, danh sách mã lỗi (`ITEM_NOT_FOUND`, `ITEM_INACTIVE`, `NO_APPROVED_BOM`, `NO_APPROVED_ROUTING`, `UOM_MISMATCH`, `LINE_NOT_FOUND`, `INVALID_QTY`, `INVALID_DATES`, `ORDER_ALREADY_EXISTS`, `CANNOT_CANCEL`, `PERIOD_CLOSED`), topology queue.
+  - File: `docker-compose.yml`, `.env.example`, `src/MiniMes.Contracts/Erp/*.cs`, `docs/erp-interface.md`.
+  - Kiểm tra: `docker compose --profile erp up -d` → management UI `http://localhost:15672` đăng nhập được; unit test serialize/deserialize envelope + payload round-trip cho 5 loại (tên trường camelCase như hợp đồng MQTT).
+
+- [ ] **Bước 2 — Domain: Inbox, Outbox, backoff + migration (2 giờ)**
+  - Việc cần làm: entity `InboxMessage`, `OutboxMessage` với state machine mục 2.4 (`MarkSent`, `MarkFailedAttempt`, `Acknowledge`, `Reject`, `Resend`, `Resolve`); `RetryBackoff.Next(attempts, jitter)` hàm thuần; cấu hình EF (enum lưu chuỗi, index mục 2.3–2.4, unique `(MessageType, AggregateKey)`); filtered unique `WorkOrder.ExternalRef` (mục 2.2); migration `M8_ErpIntegration`; `ErpOptions` (`Enabled`, `MaxAttempts`, `PendingAlertMinutes`, kết nối RabbitMQ).
+  - File: `src/MiniMes.Domain/Integration/*.cs`, `src/MiniMes.Infrastructure/Persistence/Configurations/IntegrationConfigurations.cs`, migration.
+  - Kiểm tra: unit test state machine (≥ 12 case: chuyển hợp lệ, chuyển sai → `DomainException`, Resend reset Attempts, Resolve thiếu lý do, hết lần thử → Failed) và bảng backoff (attempt 1…12, chặn trần, jitter biên). Integration: 2 WO cùng `ExternalRef` → 409; WO cũ `Cancelled` thì tạo được; 2 outbox cùng `(type, WoNo)` → 409. Migration Down/Up chạy trên DB dev.
+
+- [ ] **Bước 3 — MockErp (3 giờ)**
+  - Việc cần làm: project `MiniMes.MockErp` (sau khi D3 được duyệt), thêm vào `MiniMes.slnx`, cập nhật `DependencyTests`; SQLite store mục 2.5; khai báo topology; vòng lặp lệnh console; consumer `erp.mes-in` (idempotent, ghi sổ, `ErpAck`); `period close/open`.
+  - File: `src/MiniMes.MockErp/*`, `tests/MiniMes.UnitTests/Architecture/DependencyTests.cs`.
+  - Kiểm tra: chạy tay `order PCB-A 200 L1` → message hiện trong queue `mes.erp-in` (management UI, "Get messages"); publish tay 1 confirmation vào `erp.mes-in` 2 lần cùng `MessageId` → `stock` chỉ tăng 1 lần, ACK gửi 2 lần.
+
+- [ ] **Bước 4 — Chiều xuống trong MES (3,5 giờ)**
+  - Việc cần làm: `RabbitMqConnection` (singleton, reconnect bằng Polly, log trạng thái); `ErpInboundConsumer` (`BackgroundService`, manual ack, `BasicQos(10)`, phân loại kết quả mục 2.2); use case `ImportProductionOrder` + `ProductionOrderValidator` (I4) dùng lại logic tạo WO của M2 (thêm `WorkOrder.CreateFromErp(..., externalRef)` hoặc tham số `externalRef` cho `Create`); `CancelProductionOrder` (I7, dùng `WorkOrder.Cancel` + hủy serial như handler M2); ACK nghiệp vụ về ERP qua Outbox; chỉ đăng ký khi `Erp:Enabled`.
+  - File: `src/MiniMes.Infrastructure/Integration/*`, `src/MiniMes.Application/Integration/ImportProductionOrder.cs`, `CancelProductionOrder.cs`, `ProductionOrderValidator.cs`.
+  - Kiểm tra: unit test validator bảng (≥ 10 case: mỗi mã lỗi một case, số lượng 0, số lượng lẻ 12.5, ngày kết thúc trước ngày bắt đầu, nhiều lỗi cùng lúc trả đủ). Integration (DB thật, gọi thẳng use case, chưa cần broker): lệnh đúng → WO Draft có `ExternalRef`, Inbox `Processed`; cùng `MessageId` lần 2 → `Duplicate`, vẫn 1 WO; `MessageId` mới cùng số lệnh → không thêm WO (I3), Inbox `Failed ORDER_ALREADY_EXISTS`; item lạ → 0 WO, Inbox `Failed`, 1 Outbox `ErpAck Rejected`; cancel WO Draft → `Cancelled`; cancel WO có sản lượng → `Rejected CANNOT_CANCEL`, WO không đổi.
+
+- [ ] **Bước 5 — Chiều lên: ghi Outbox khi WO Completed (2 giờ)**
+  - Việc cần làm: notification `WorkOrderCompleted(WoId, QtyGood)` phát từ `ScanExecutor` (sau `TryAutoComplete` trả `true`) và từ handler Complete tay, trong transaction hiện có; handler `EnqueueErpMessages` mục 2.3 (GI gom từ `SerialComponent` join `MaterialLot`, `Item` để lấy mã và UoM; scrap = serial `Scrapped`).
+  - File: `src/MiniMes.Application/Integration/EnqueueErpMessages.cs`, sửa `ScanExecutor.cs`, `WorkOrderTransitions.cs`.
+  - Kiểm tra: integration: WO 10 serial có `ExternalRef`, 8 OK + 2 scrap, Complete tay có lý do → đúng 2 dòng Outbox, GI đúng tổng theo lot (so với `SerialComponent`), confirmation 8/2; WO tự complete ở scan cuối → 2 dòng; WO không có `ExternalRef` → 0 dòng; `Erp:Enabled = false` → 0 dòng; **rollback**: giả lập lỗi sau khi ghi Outbox (handler test ném lỗi) → WO vẫn InProgress và 0 dòng Outbox. Toàn bộ test M2/M3/M6 vẫn xanh.
+
+- [ ] **Bước 6 — Outbox dispatcher và ACK consumer (3 giờ)**
+  - Việc cần làm: `OutboxDispatcher` mục 2.4 (publisher confirm, thứ tự theo WO, backoff từ Domain, `TimeProvider`); `ErpAckConsumer`; log Serilog có `{MessageId}`, `{WoNo}`; số liệu health (đếm, tuổi Pending cũ nhất).
+  - File: `src/MiniMes.Infrastructure/Integration/OutboxDispatcher.cs`, `ErpAckConsumer.cs`.
+  - Kiểm tra: unit/integration với publisher giả (interface `IErpPublisher`): lỗi publish → `Attempts` tăng, `NextAttemptAt` đúng bảng backoff (`FakeTimeProvider`); 10 lần lỗi → `Failed`; GI của WO `Failed` thì confirmation cùng WO không được gửi, WO khác vẫn đi; ACK Accepted/Rejected cập nhật đúng dòng; ACK cho `MessageId` không tồn tại → log cảnh báo, không lỗi.
+
+- [ ] **Bước 7 — Integration test đầu–cuối với RabbitMQ thật (2,5 giờ)**
+  - Việc cần làm: fixture Testcontainers RabbitMQ (+ SQL Server có sẵn); MockErp chạy trong test (tham chiếu bằng extern alias như MachineSimulator ở M4b) hoặc một consumer giả trong test đóng vai ERP; CI chạy được trên `ubuntu-latest`.
+  - File: `tests/MiniMes.IntegrationTests/Integration/ErpRoundTripTests.cs`.
+  - Kiểm tra (đây là **DoD chính**): (a) MockErp tạo lệnh → WO Draft xuất hiện trong ≤ 5 s; (b) **dừng container RabbitMQ**, complete WO, đợi 10 s, **bật lại** → MockErp nhận GI + confirmation **đúng 1 lần mỗi loại**, Outbox `Acknowledged`; (c) kill dispatcher sau publish trước khi ghi `Sent` (giả lập bằng publisher ném lỗi sau khi đã gửi) → message gửi 2 lần, `stock` chỉ tăng 1 lần; (d) message JSON hỏng → vào `mes.erp-in.dlq`, consumer vẫn chạy message sau; (e) `period close` → `Rejected PERIOD_CLOSED` → `period open` + Resend → `Acknowledged`.
+
+- [ ] **Bước 8 — Interface Monitor: API + WPF (2,5 giờ)**
+  - Việc cần làm: `IntegrationController` + query/command mục 2.6 (Reprocess chạy lại đúng use case bước 4 từ payload đã lưu; tất cả có audit + lý do); `InterfaceMonitorViewModel` trong Client.Core, `InterfaceMonitorView` trong BackOffice; chuỗi `Integration_*` trong `Strings.resx`.
+  - File: `src/MiniMes.Api/Controllers/IntegrationController.cs`, `src/MiniMes.Application/Integration/Monitor*.cs`, `src/MiniMes.Contracts/Integration/*`, `src/MiniMes.Client.Core/ViewModels/Integration/*`, `src/MiniMes.BackOffice.Wpf/Views/InterfaceMonitorView.xaml`.
+  - Kiểm tra: integration API (Reprocess sau khi import item → WO được tạo, Inbox `Processed`; Reprocess dòng `Processed` → 422; Resend/Resolve thiếu lý do → 400; Planner gọi Resend → 403; reconciliation trả đúng WO chưa ACK); unit test ViewModel (lọc, chọn dòng hiện payload, nút theo quyền và trạng thái). Chạy thật kịch bản 1.3 từ 07:30 đến 09:00 trên UI, chụp ảnh `docs/images/m8-*.png`.
+
+- [ ] **Bước 9 — Tài liệu (0,5 giờ)**
+  - Việc cần làm: ADR-011 trong `ARCHITECTURE.md` (outbox/inbox, ACK nghiệp vụ, vì sao RabbitMQ chứ không gọi API ERP trực tiếp); thêm sự cố vào `docs/incidents.md` nếu gặp; README: cách bật profile `erp`, chạy MockErp; cập nhật `spec-v2.md` B11.
+  - Kiểm tra: clone sạch, `docker compose --profile erp up -d`, chạy API + MockErp, kịch bản `order` → Release → chạy → `stock` tăng, theo README không cần hỏi thêm.
+
+### Nếu bị kẹt
+
+| Triệu chứng | Kiểm tra |
+| --- | --- |
+| Consumer không nhận gì | Queue đã bind đúng exchange/routing key chưa (management UI → Exchanges → Bindings)? Consumer khai báo queue khác tên? `Erp:Enabled` có bật? |
+| Message biến mất khi restart broker | Queue `durable`? Message `Persistent = true`? |
+| Message lặp vô hạn, CPU cao | Đang `BasicNack(requeue: true)` cho lỗi dữ liệu → chuyển thành lưu `Failed` + ack, hoặc DLQ |
+| `BasicPublishAsync` không bao giờ lỗi dù broker tắt | Chưa bật publisher confirm trong `CreateChannelOptions` |
+| Test "đúng 1 lần" lúc xanh lúc đỏ | Test đợi bằng `Task.Delay` cố định; đổi sang đợi điều kiện có timeout (poll DB/SQLite mỗi 200 ms, tối đa 30 s) |
+| WO Completed nhưng không có Outbox | Notification phát **sau** commit, hoặc handler chạy trong `DbContext` khác; WO không có `ExternalRef`; cờ tắt |
+| `ObjectDisposedException` trong consumer | Consumer singleton dùng `DbContext` scoped: tạo scope mới (`IServiceScopeFactory`) cho mỗi message |
+| Hai WO cho một lệnh ERP | Filtered unique index thiếu, hoặc lọc sai trạng thái (`Cancelled` lưu dạng chuỗi?) |
+
+---
+
+## 4. Vì sao chọn giải pháp này
+
+| Quyết định | Đã chọn | Phương án khác | Vì sao không chọn | Khi nào nên đổi |
+| --- | --- | --- | --- | --- |
+| Kênh truyền | RabbitMQ (spec.md M8) | Bảng trung gian trong DB; REST gọi thẳng; file CSV | Bảng trung gian: hai hệ phụ thuộc schema DB của nhau. REST gọi thẳng: ERP chết là MES phải tự lo hàng đợi. File: khó biết đã xử lý chưa | Nhà máy đã có chuẩn (thường là interface table hoặc SAP PI): theo chuẩn đó, giữ nguyên outbox/inbox phía MES |
+| Gửi lên | Transactional Outbox trong SQL Server | Gửi ngay sau commit; transaction phân tán (MSDTC) | Gửi sau commit mất message khi process chết; MSDTC không hỗ trợ RabbitMQ, nặng nề | Khi có CDC/Debezium: đọc outbox từ log DB thay vì polling |
+| Khử trùng | Inbox với `MessageId` PK + unique `ExternalRef` | Chỉ unique `ExternalRef` | Không phân biệt được "gửi lại" và "ERP tạo trùng"; không có dấu vết message đã nhận để Reprocess | Không nên đổi |
+| Xác nhận | ACK nghiệp vụ từ ERP, tách `Sent` / `Acknowledged` | Coi publish thành công là xong | Không biết ERP từ chối (khóa kỳ, sai mã) | Không nên đổi |
+| Retry | `NextAttemptAt` lưu DB + backoff hàm thuần; Polly chỉ cho kết nối | Polly retry trong bộ nhớ | Restart mất lịch retry; Monitor không thấy | Không cần đổi |
+| Thời điểm gửi | 1 lần khi WO Completed | Confirmation từng phần mỗi ca/giờ | Đơn giản, đủ để kể chuyện; số liệu từng phần cần thêm "delta hay lũy kế" | Lệnh chạy nhiều ngày, ERP cần WIP: gửi confirmation từng phần, **lũy kế** + số thứ tự |
+| Tiêu hao | Số thực tế từ `SerialComponent` | Backflush định mức × sản lượng | Lệch khi rework/thay linh kiện | ERP bắt buộc backflush: vẫn gửi chênh lệch (variance) |
+| Mã line | ERP gửi đúng `Line.Code` của MES (thỏa thuận trong hợp đồng) | Bảng ánh xạ work center ERP ↔ line MES | Thêm bảng + màn hình cho 2 line demo | Nhiều nhà máy/ERP đặt tên khác: thêm bảng ánh xạ |
+| Dispatcher nhiều instance | 1 instance | Claim dòng bằng `UPDLOCK, READPAST` | Dự án chạy 1 API | Scale ngang API |
+| Trạng thái WO từ ERP | Luôn Draft, Planner Release | Tự Release | MES phải kiểm tra trước khi line chạy (I5) | Không nên đổi |
+
+**Nói lại được khi phỏng vấn.** Interface MES–ERP có 5 vấn đề: hợp đồng dữ liệu, không mất, không trùng, lỗi nghiệp vụ, giám sát. Dự án giải bằng: (1) tài liệu interface có version và mã lỗi; (2) Transactional Outbox: thay đổi nghiệp vụ và message cùng một transaction, worker gửi lại tới khi broker xác nhận; (3) at-least-once + idempotent receiver ở cả hai phía (Inbox, `ProcessedMessages`), thêm khóa nghiệp vụ unique; (4) phân biệt lỗi kỹ thuật (retry có backoff) và lỗi dữ liệu (lưu lại, người sửa, Reprocess), ACK nghiệp vụ từ ERP; (5) Interface Monitor với tuổi message cũ nhất và đối soát.
+
+---
+
+## 5. Hoàn thành module
+
+### 5.1 Definition of Done
+
+- [ ] `order` trong MockErp → WO Draft có `ExternalRef` trong MES; gửi lại cùng/khác `MessageId` không sinh WO thứ hai.
+- [ ] Lệnh sai (item lạ, UoM sai, line lạ) → không tạo gì, Inbox `Failed` có mã lỗi, ERP nhận ACK `Rejected`; sửa master data → Reprocess tạo được WO.
+- [ ] WO Completed → GI + confirmation gửi ERP **đúng 1 lần mỗi loại**, kể cả khi RabbitMQ bị tắt giữa chừng (Testcontainers).
+- [ ] Số gửi lên khớp số thực tế: yield = `QtyGoodLastStep`, scrap = serial `Scrapped`, GI = tổng `SerialComponent` theo lot.
+- [ ] Khóa kỳ trong MockErp → `Rejected` hiện trên Monitor; mở kỳ + Resend → `Acknowledged`.
+- [ ] Message hỏng vào DLQ, không chặn message sau.
+- [ ] `Erp:Enabled = false` → toàn bộ test hiện có xanh, không có dòng Outbox nào.
+- [ ] Interface Monitor: lọc, xem payload, Reprocess/Resend/Resolve có lý do và audit; health hiện tuổi Pending cũ nhất.
+- [ ] ADR-011, `docs/erp-interface.md`, README cập nhật.
+
+### 5.2 Tự kiểm tra
+
+1. Vì sao không gọi `BasicPublishAsync` ngay trong handler Complete WO, trước `CommitAsync`?
+<details><summary>Gợi ý</summary>Publish rồi commit lỗi → ERP nhận confirmation của WO thật ra chưa Completed. Đổi thứ tự (commit rồi publish) thì process chết giữa hai bước → mất message. Outbox chỉ ghi DB trong transaction, gửi sau, nên cả hai trường hợp đều không xảy ra.</details>
+
+2. "Exactly-once delivery" có tồn tại không? Dự án đảm bảo gì?
+<details><summary>Gợi ý</summary>Qua mạng không thể đảm bảo giao đúng 1 lần (ACK có thể mất). Dự án đảm bảo giao ít nhất 1 lần (outbox + retry + publisher confirm + manual ack) và bên nhận idempotent (MessageId), nên **hiệu ứng** là đúng 1 lần.</details>
+
+3. Consumer nhận lệnh có item không tồn tại. Vì sao không `BasicNack(requeue: true)`?
+<details><summary>Gợi ý</summary>Lỗi dữ liệu sẽ lặp lại mãi, message quay vòng vô hạn, chặn hàng đợi và làm đầy log. Lưu Inbox Failed + ack broker; người sửa master data rồi Reprocess từ payload đã lưu.</details>
+
+4. Đã có Inbox với `MessageId` rồi, sao còn cần unique `ExternalRef`?
+<details><summary>Gợi ý</summary>Inbox chống "cùng message giao lại". Unique ExternalRef chống "ERP gửi cùng lệnh nhưng message khác" (lỗi phía ERP, người dùng bấm gửi 2 lần). Hai lớp chặn hai nguyên nhân khác nhau.</details>
+
+5. `Sent` khác `Acknowledged` thế nào, và vì sao reconciliation chỉ tin `Acknowledged`?
+<details><summary>Gợi ý</summary>Sent = broker đã nhận. Acknowledged = ERP đã xử lý và chấp nhận. Giữa hai bước ERP có thể từ chối (khóa kỳ, sai mã) hoặc chưa đọc. Chỉ Acknowledged mới chắc chắn sổ ERP đã có số liệu.</details>
+
+6. Vì sao GI phải gửi trước confirmation của cùng WO, và dispatcher làm thế nào?
+<details><summary>Gợi ý</summary>ERP tính giá thành thành phẩm từ NVL đã xuất; nhận GR trước GI thì giá thành tạm sai, có ERP từ chối. Dispatcher gửi theo Id tăng dần và bỏ qua message của WO đang có message trước chưa gửi được.</details>
+
+### 5.3 Câu hỏi phỏng vấn liên quan
+
+1. **"Interface ERP lỗi giữa đêm thì bạn làm gì?"** — Mở Interface Monitor: lỗi kỹ thuật (broker/ERP không kết nối) hay nghiệp vụ (mã lỗi)? Kỹ thuật: message vẫn an toàn trong Outbox và tự gửi lại khi kết nối lại, chỉ cần theo dõi tuổi message cũ nhất. Nghiệp vụ: đọc payload và mã lỗi, phối hợp key user sửa dữ liệu (mở kỳ, tạo mã vật tư), rồi Resend/Reprocess. Cuối cùng chạy reconciliation để xác nhận hai hệ khớp, ghi vào nhật ký sự cố.
+2. **"Làm sao không gửi trùng confirmation?"** — Không thể tránh gửi trùng ở tầng mạng; tránh **ghi sổ trùng**: `MessageId` cố định khi gửi lại, ERP khử trùng; MES có unique `(MessageType, WoNo)` nên một WO chỉ sinh một confirmation dù bấm Complete hai lần.
+3. **"MES và ERP lệch tồn kho, bạn tìm nguyên nhân thế nào?"** — Reconciliation theo WO: WO nào Completed mà confirmation chưa ACK; so GI gửi lên với `SerialComponent`; xem message `Rejected`/`Failed`, `Resolve` thủ công; kiểm tra lệnh ERP sửa số lượng sau khi MES đã nhận (ngoài phạm vi, cần quy trình).
+4. **"ERP hủy lệnh khi line đang chạy?"** — MES từ chối (WO đã có sản lượng không hủy được, rule R7 M2), trả ACK `Rejected CANNOT_CANCEL`; quy trình đúng là Supervisor dừng/complete sớm WO có lý do, rồi ERP xử lý phần còn lại (TECO trong SAP).
+5. **"Interface table với message queue khác nhau thế nào?"** — Cùng bản chất: bảng có cột cờ là một hàng đợi. Interface table đơn giản, dễ debug bằng SQL, nhưng gắn chặt hai DB và phải tự làm polling, khóa, dọn dữ liệu. Queue tách rời hai hệ, có sẵn ack/DLQ, nhưng thêm một thành phần phải vận hành. Outbox/Inbox của MES dùng được với cả hai.
+
+### 5.4 Tài liệu đọc thêm
+
+- microservices.io: "Pattern: Transactional outbox", "Pattern: Idempotent Consumer".
+- RabbitMQ docs: "Consumer Acknowledgements and Publisher Confirms", "Dead Letter Exchanges", "Reliability Guide"; .NET client guide cho bản 7.x (API async).
+- learn.microsoft.com: "Implement background tasks in microservices with IHostedService"; EF Core "Transactions".
+- SAP Help: "Confirmations (PP)", "Goods Movements for Production Orders", movement type 101/261; IDoc `LOIPRO`. Không cần SAP thật, chỉ để biết thuật ngữ khi key user nói chuyện.
+- ISA-95 Part 3 / B2MML: định dạng XML chuẩn cho trao đổi Level 3–4 (production schedule, production performance), để biết có chuẩn tồn tại.
+- Trong dự án: M2 (state machine, rule R7, `ExternalRef`), M3 (`ScanExecutor`, `TryAutoComplete`), M4b (SQLite outbox của gateway: cùng ý tưởng store-and-forward ở tầng thấp hơn), M6 (`SerialComponent`, notification trong transaction), M3b mục 2.1 (filtered unique index).
