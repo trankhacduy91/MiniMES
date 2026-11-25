@@ -82,8 +82,30 @@ services:
       simulator:
         condition: service_started
 
+  # M8 (optional): the broker between the ERP (MockErp) and the MES. Own profile, so a plain "up -d" does not start it:
+  #   docker compose --profile erp up -d        management UI: http://localhost:15672
+  rabbitmq:
+    profiles: ["erp"]
+    image: rabbitmq:4-management
+    container_name: mes-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-minimes}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-ChangeMe-Rabbit1}   # dev broker only; set your own in .env
+    ports:
+      - "5672:5672"     # AMQP
+      - "15672:15672"   # management UI
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq   # durable queues and persistent messages survive a container restart
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
 volumes:
   mssql-data:
   mosquitto-data:
   gateway-data:
   gateway-pki:
+  rabbitmq-data:
