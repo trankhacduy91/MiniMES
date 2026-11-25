@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using MiniMes.Contracts.Erp;
 using MiniMes.MockErp.Store;
@@ -95,19 +94,4 @@ public sealed class ErpProcessor(ErpStore store, TimeProvider time, ILogger<ErpP
 
     private static ErpEnvelope Answer(ErpEnvelope msg, string result, string? code, string? text, DateTime now)
         => ErpEnvelope.Wrap(new ErpAck(msg.MessageId, result, code, text), ErpSources.Erp, now);
-
-    public static ErpEnvelope? TryRead(ReadOnlySpan<byte> body, out string? error)
-    {
-        try
-        {
-            var e = JsonSerializer.Deserialize<ErpEnvelope>(body, ErpJson.Options);
-            error = e is null || e.MessageId == Guid.Empty || string.IsNullOrWhiteSpace(e.MessageType) ? "Not an ERP envelope." : null;
-            return error is null ? e : null;
-        }
-        catch (JsonException ex)
-        {
-            error = ex.Message;
-            return null;
-        }
-    }
 }

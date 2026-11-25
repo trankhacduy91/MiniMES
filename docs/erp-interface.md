@@ -33,12 +33,14 @@ Mọi message có cùng phần vỏ:
 
 ### 3.1 `ProductionOrderReleased` (ERP → MES)
 
+MES kiểm tra **hết** các điều kiện dưới đây và báo **mọi** lỗi trong một lần (`code` của `ErpAck` là lỗi đầu tiên, `text` liệt kê tất cả dạng `CODE: diễn giải; CODE: …`), để key user sửa lệnh một lượt.
+
 ERP release lệnh sản xuất. MES kiểm tra toàn bộ (I4), đúng hết thì tạo WO **Draft** với `ExternalRef = erpOrderNo` (I5); sai thì không tạo gì và trả `ErpAck Rejected`.
 
 | Trường | Kiểu | Bắt buộc | Kiểm tra phía MES | Mã lỗi |
 | --- | --- | :-: | --- | --- |
-| `erpOrderNo` | string ≤ 50 | ✔ | Chưa có WO hiệu lực (khác `Cancelled`) cùng số lệnh (I3) | `ORDER_ALREADY_EXISTS` |
-| `itemCode` | string | ✔ | Có trong master data MES / đang active / có BOM và routing approved | `ITEM_NOT_FOUND` / `ITEM_INACTIVE` / `NO_APPROVED_BOM` / `NO_APPROVED_ROUTING` |
+| `erpOrderNo` | string ≤ 50 | ✔ | Có, ≤ 50 ký tự / chưa có WO hiệu lực (khác `Cancelled`) cùng số lệnh (I3) | `INVALID_ORDER_NO` / `ORDER_ALREADY_EXISTS` |
+| `itemCode` | string | ✔ | Có trong master data MES / đang active / không phải NVL (Raw) / có BOM và routing approved đang hiệu lực | `ITEM_NOT_FOUND` / `ITEM_INACTIVE` / `ITEM_NOT_PRODUCIBLE` / `NO_APPROVED_BOM` / `NO_APPROVED_ROUTING` |
 | `qty` | decimal | ✔ | Số nguyên > 0 (WO đếm theo serial) | `INVALID_QTY` |
 | `uom` | string | ✔ | Trùng `Item.Uom` của MES, không quy đổi | `UOM_MISMATCH` |
 | `lineCode` | string | ✔ | `Line.Code` có trong MES | `LINE_NOT_FOUND` |
@@ -145,8 +147,10 @@ ERP chỉ ghi `messageId` vào danh sách "đã xử lý" khi **chấp nhận**.
 
 | Mã | Bên trả | Khi nào | Ai sửa |
 | --- | --- | --- | --- |
+| `INVALID_ORDER_NO` | MES | `erpOrderNo` trống hoặc dài hơn 50 ký tự | Đội ERP sửa interface |
 | `ITEM_NOT_FOUND` | MES | `itemCode` không có trong master data MES | Kỹ sư công nghệ tạo/import item (M1), rồi IT MES Reprocess |
 | `ITEM_INACTIVE` | MES | Item có nhưng `IsActive = false` | Như trên |
+| `ITEM_NOT_PRODUCIBLE` | MES | Item là NVL (Raw): mua về, không sản xuất | Key user ERP sửa lệnh (sai mã hàng) |
 | `NO_APPROVED_BOM` | MES | Item chưa có BOM approved đang hiệu lực | Kỹ sư công nghệ duyệt BOM |
 | `NO_APPROVED_ROUTING` | MES | Item chưa có routing approved đang hiệu lực | Kỹ sư công nghệ duyệt routing |
 | `UOM_MISMATCH` | MES | `uom` khác `Item.Uom` | Thống nhất master data hai bên |

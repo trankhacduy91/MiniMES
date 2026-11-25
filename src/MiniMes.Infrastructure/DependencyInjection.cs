@@ -66,6 +66,14 @@ public static class DependencyInjection
         services.Configure<MaterialOptions>(config.GetSection(MaterialOptions.SectionName));   // M6
         services.Configure<SpcOptions>(config.GetSection(SpcOptions.SectionName));             // M7
         services.Configure<MiniMes.Application.Integration.ErpOptions>(config.GetSection(MiniMes.Application.Integration.ErpOptions.SectionName));   // M8
+        // M8: the handler needs no broker (the tests drive it); the connection and the consumer exist only when
+        // the interface is on, so with Erp:Enabled = false the MES never touches RabbitMQ.
+        services.AddSingleton<Integration.ErpDeliveryHandler>();
+        if (config.GetValue(MiniMes.Application.Integration.ErpOptions.SectionName + ":" + nameof(MiniMes.Application.Integration.ErpOptions.Enabled), false))
+        {
+            services.AddSingleton<Integration.RabbitMqConnection>();
+            services.AddHostedService<Integration.ErpInboundConsumer>();
+        }
         // [v2] M7 2.3b: off in Testing, the tests call the sampler with a FakeTimeProvider (like the OEE job).
         if (config.GetValue(SpcOptions.SectionName + ":" + nameof(SpcOptions.SamplerEnabled), true))
             services.AddHostedService<ProcessSpcSampler>();

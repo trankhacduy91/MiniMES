@@ -25,6 +25,25 @@ public sealed record ErpEnvelope(
             DateTime.SpecifyKind(occurredAtUtc, DateTimeKind.Utc), source,
             JsonSerializer.SerializeToElement(payload, ErpJson.Options));
 
+    // A delivery from the broker: null + error when it is not an envelope at all (bad JSON, no id, no type).
+    // Such a message cannot even be logged by id, let alone answered: the receiver dead-letters it.
+    public static ErpEnvelope? TryParse(ReadOnlySpan<byte> body, out string? error)
+    {
+        try
+        {
+            var e = JsonSerializer.Deserialize<ErpEnvelope>(body, ErpJson.Options);
+            error = e is null || e.MessageId == Guid.Empty || string.IsNullOrWhiteSpace(e.MessageType)
+                || e.Payload.ValueKind != JsonValueKind.Object
+                ? "Not an ERP envelope (messageId, messageType and payload are required)." : null;
+            return error is null ? e : null;
+        }
+        catch (JsonException ex)
+        {
+            error = ex.Message;
+            return null;
+        }
+    }
+
     // Throws when the envelope carries another message type: reading a confirmation as an order is a bug, not data.
     public T ReadPayload<T>() where T : class
     {
@@ -110,8 +129,10 @@ public static class ErpAckResults
 public static class ErpErrorCodes
 {
     // MES refuses an order (rule I4, I3, I7)
+    public const string InvalidOrderNo = "INVALID_ORDER_NO";
     public const string ItemNotFound = "ITEM_NOT_FOUND";
     public const string ItemInactive = "ITEM_INACTIVE";
+    public const string ItemNotProducible = "ITEM_NOT_PRODUCIBLE";   // raw material: bought, never made
     public const string NoApprovedBom = "NO_APPROVED_BOM";
     public const string NoApprovedRouting = "NO_APPROVED_ROUTING";
     public const string UomMismatch = "UOM_MISMATCH";

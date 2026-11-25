@@ -25,7 +25,7 @@ public sealed class ErpMessageHandler(ErpProcessor processor, IErpPublisher publ
     // (Ack first, answer second would lose the answer for good in that case.)
     public async Task<bool> HandleAsync(ReadOnlyMemory<byte> body, CancellationToken ct)
     {
-        var message = ErpProcessor.TryRead(body.Span, out var error);
+        var message = ErpEnvelope.TryParse(body.Span, out var error);
         if (message is null)
         {
             log.LogError("Dropped a message that is not an ERP envelope: {Error}", error);

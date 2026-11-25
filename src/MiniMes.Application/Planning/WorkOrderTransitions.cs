@@ -103,18 +103,26 @@ public sealed class CancelWorkOrderHandler(IAppDbContext db) : IRequestHandler<C
         await using var tx = await db.BeginTransactionAsync(ct);
         var wo = await db.LoadWorkOrderAsync(cmd.Id, ct);
         db.ApplyRowVersion(wo, cmd.RowVersion);
-        wo.Cancel(cmd.Reason!);   // R7: refused once there is output
+        await db.CancelWithSerialsAsync(wo, cmd.Reason!, ct);
+        await tx.CommitAsync(ct);
+        return await db.GetWorkOrderDtoAsync(wo.Id, ct);
+    }
+}
+
+internal static class WorkOrderCancellation
+{
+    // Rules R7 + R8, shared by the planner's Cancel and the ERP's cancellation (M8). The caller owns the transaction.
+    public static async Task CancelWithSerialsAsync(this IAppDbContext db, WorkOrder wo, string reason, CancellationToken ct)
+    {
+        wo.Cancel(reason);   // R7: refused once there is output
         await db.SaveChangesAsync(ct);
 
-        var scrapReason = $"Work order cancelled: {cmd.Reason}";
+        var scrapReason = $"Work order cancelled: {reason}";
         if (scrapReason.Length > Serial.ScrapReasonMaxLength) scrapReason = scrapReason[..Serial.ScrapReasonMaxLength];
         await db.Serials.Where(s => s.WorkOrderId == wo.Id && s.Status == SerialStatus.Created)
             .ExecuteUpdateAsync(set => set
                 .SetProperty(s => s.Status, SerialStatus.Scrapped)
                 .SetProperty(s => s.ScrapReason, scrapReason), ct);
-
-        await tx.CommitAsync(ct);
-        return await db.GetWorkOrderDtoAsync(wo.Id, ct);
     }
 }
 
