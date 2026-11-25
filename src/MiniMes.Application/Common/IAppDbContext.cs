@@ -5,6 +5,7 @@ using MiniMes.Domain.Andon;
 using MiniMes.Domain.Audit;
 using MiniMes.Domain.Execution;
 using MiniMes.Domain.Factory;
+using MiniMes.Domain.Integration;
 using MiniMes.Domain.Machines;
 using MiniMes.Domain.Material;
 using MiniMes.Domain.Packing;
@@ -93,6 +94,10 @@ public interface IAppDbContext
     DbSet<HoldRecord> HoldRecords { get; }
     DbSet<FaiTemplate> FaiTemplates { get; }
     DbSet<FaiRecord> FaiRecords { get; }
+
+    // M8: ERP interface (inbox / outbox)
+    DbSet<InboxMessage> InboxMessages { get; }
+    DbSet<OutboxMessage> OutboxMessages { get; }
 
     // A unique-index violation (two requests racing past the "already exists" check) comes out as
     // ConflictException (409), so handlers never see provider-specific SQL errors.

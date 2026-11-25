@@ -7,6 +7,7 @@ using MiniMes.Domain.Audit;
 using MiniMes.Domain.Common;
 using MiniMes.Domain.Execution;
 using MiniMes.Domain.Factory;
+using MiniMes.Domain.Integration;
 using MiniMes.Domain.Machines;
 using MiniMes.Domain.Material;
 using MiniMes.Domain.Packing;
@@ -85,6 +86,8 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<HoldRecord> HoldRecords => Set<HoldRecord>();
     public DbSet<FaiTemplate> FaiTemplates => Set<FaiTemplate>();
     public DbSet<FaiRecord> FaiRecords => Set<FaiRecord>();
+    public DbSet<InboxMessage> InboxMessages => Set<InboxMessage>();   // M8
+    public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
 
     public Task<IDbContextTransaction> BeginTransactionAsync(CancellationToken ct = default)
         => Database.BeginTransactionAsync(ct);

@@ -33,7 +33,7 @@ public class WorkOrder : AuditableEntity, IAudited
     public string? HoldReason { get; private set; }
     public string? CompleteReason { get; private set; }            // only for a manual complete below the planned qty
     public string? CancelReason { get; private set; }
-    public string? ExternalRef { get; private set; }               // ERP order number, reserved for M8: no logic uses it
+    public string? ExternalRef { get; private set; }               // M8: ERP order number; at most one live WO per number (filtered unique index)
     public byte[] RowVersion { get; private set; } = [];           // optimistic concurrency (spec 2.2)
 
     public List<WorkOrderMaterial> Materials { get; private set; } = [];
@@ -41,14 +41,21 @@ public class WorkOrder : AuditableEntity, IAudited
 
     private WorkOrder() { WoNo = string.Empty; }
 
+    public const int ExternalRefMaxLength = 50;
+
+    // externalRef: the ERP order number when the order came from the ERP (M8); null for an order made in the MES.
     public static WorkOrder Create(string woNo, int itemId, int lineId, int plannedQty,
-        DateTime plannedStart, DateTime plannedEnd, int priority = DefaultPriority, bool requireFai = true)
+        DateTime plannedStart, DateTime plannedEnd, int priority = DefaultPriority, bool requireFai = true,
+        string? externalRef = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(woNo);
         if (woNo.Length > WoNoMaxLength) throw new DomainException($"WoNo must be at most {WoNoMaxLength} characters.");
         RequirePriority(priority);
+        externalRef = string.IsNullOrWhiteSpace(externalRef) ? null : externalRef.Trim();
+        if (externalRef?.Length > ExternalRefMaxLength)
+            throw new DomainException($"ExternalRef must be at most {ExternalRefMaxLength} characters.");
 
-        var wo = new WorkOrder { WoNo = woNo, ItemId = itemId, Priority = priority };
+        var wo = new WorkOrder { WoNo = woNo, ItemId = itemId, Priority = priority, ExternalRef = externalRef };
         wo.SetPlan(lineId, plannedQty, plannedStart, plannedEnd, requireFai);
         return wo;
     }

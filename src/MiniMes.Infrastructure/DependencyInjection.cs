@@ -65,6 +65,7 @@ public static class DependencyInjection
         services.Configure<OeeOptions>(config.GetSection(OeeOptions.SectionName));   // M5
         services.Configure<MaterialOptions>(config.GetSection(MaterialOptions.SectionName));   // M6
         services.Configure<SpcOptions>(config.GetSection(SpcOptions.SectionName));             // M7
+        services.Configure<MiniMes.Application.Integration.ErpOptions>(config.GetSection(MiniMes.Application.Integration.ErpOptions.SectionName));   // M8
         // [v2] M7 2.3b: off in Testing, the tests call the sampler with a FakeTimeProvider (like the OEE job).
         if (config.GetValue(SpcOptions.SectionName + ":" + nameof(SpcOptions.SamplerEnabled), true))
             services.AddHostedService<ProcessSpcSampler>();

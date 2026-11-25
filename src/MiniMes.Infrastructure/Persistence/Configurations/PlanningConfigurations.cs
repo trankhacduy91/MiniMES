@@ -43,7 +43,12 @@ public class WorkOrderConfiguration : IEntityTypeConfiguration<WorkOrder>
         b.Property(x => x.HoldReason).HasMaxLength(WorkOrder.ReasonMaxLength);
         b.Property(x => x.CompleteReason).HasMaxLength(WorkOrder.ReasonMaxLength);
         b.Property(x => x.CancelReason).HasMaxLength(WorkOrder.ReasonMaxLength);
-        b.Property(x => x.ExternalRef).HasMaxLength(50);   // M8; nullable, nothing reads it yet
+        b.Property(x => x.ExternalRef).HasMaxLength(WorkOrder.ExternalRefMaxLength);
+        // M8 rule I3: one ERP order makes at most one live WO, even when the ERP sends it again under a new MessageId.
+        // A cancelled WO does not count: the ERP may release the order again after the MES cancelled it.
+        b.HasIndex(x => x.ExternalRef).IsUnique()
+         .HasFilter("[ExternalRef] IS NOT NULL AND [Status] <> 'Cancelled'")
+         .HasDatabaseName("UX_WorkOrders_LiveExternalRef");
         b.Property(x => x.CreatedBy).HasMaxLength(100);
         // SQL Server rowversion: EF adds "AND RowVersion = @original" to every UPDATE; 0 rows -> concurrency error.
         b.Property(x => x.RowVersion).IsRowVersion();
