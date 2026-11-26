@@ -2105,4 +2105,139 @@
   <data name="Holds_Active" xml:space="preserve">
     <value>Still held</value>
   </data>
+  <data name="Menu_Interfaces" xml:space="preserve">
+    <value>ERP interface</value>
+  </data>
+  <data name="Integration_Title" xml:space="preserve">
+    <value>ERP interface monitor</value>
+  </data>
+  <data name="Integration_Inbound" xml:space="preserve">
+    <value>From ERP</value>
+  </data>
+  <data name="Integration_Outbound" xml:space="preserve">
+    <value>To ERP</value>
+  </data>
+  <data name="Integration_Reconciliation" xml:space="preserve">
+    <value>Reconciliation</value>
+  </data>
+  <data name="Integration_Filter" xml:space="preserve">
+    <value>Status</value>
+  </data>
+  <data name="Integration_Search" xml:space="preserve">
+    <value>Order / WO</value>
+  </data>
+  <data name="Integration_Refresh" xml:space="preserve">
+    <value>Refresh</value>
+  </data>
+  <data name="Integration_Health" xml:space="preserve">
+    <value>{0} · Pending {1} · Failed {2} · Rejected {3} · From ERP failed {4}</value>
+  </data>
+  <data name="Integration_OldestPending" xml:space="preserve">
+    <value> · oldest pending {0} min</value>
+  </data>
+  <data name="Integration_InterfaceOff" xml:space="preserve">
+    <value>Interface OFF</value>
+  </data>
+  <data name="Integration_BrokerUp" xml:space="preserve">
+    <value>Broker connected</value>
+  </data>
+  <data name="Integration_BrokerDown" xml:space="preserve">
+    <value>Broker NOT connected</value>
+  </data>
+  <data name="Integration_Resolved" xml:space="preserve">
+    <value>resolved by hand</value>
+  </data>
+  <data name="Integration_OutboundStatus" xml:space="preserve">
+    <value>{0} · {1} failed tries</value>
+  </data>
+  <data name="Integration_LastManual" xml:space="preserve">
+    <value>{0} by {1} at {2}: {3}</value>
+  </data>
+  <data name="Integration_Reprocessed" xml:space="preserve">
+    <value>Message processed again.</value>
+  </data>
+  <data name="Integration_Resent" xml:space="preserve">
+    <value>Message queued to be sent again.</value>
+  </data>
+  <data name="Integration_ResolvedDone" xml:space="preserve">
+    <value>Message marked as resolved by hand.</value>
+  </data>
+  <data name="Integration_ReasonRequired" xml:space="preserve">
+    <value>Enter a reason first.</value>
+  </data>
+  <data name="Integration_Reconciled" xml:space="preserve">
+    <value>MES and ERP agree for these days: every completed order is booked.</value>
+  </data>
+  <data name="Integration_Reason" xml:space="preserve">
+    <value>Reason (required)</value>
+  </data>
+  <data name="Integration_Reprocess" xml:space="preserve">
+    <value>Reprocess</value>
+  </data>
+  <data name="Integration_Resend" xml:space="preserve">
+    <value>Resend</value>
+  </data>
+  <data name="Integration_Resolve" xml:space="preserve">
+    <value>Mark resolved</value>
+  </data>
+  <data name="Integration_Payload" xml:space="preserve">
+    <value>Payload</value>
+  </data>
+  <data name="Integration_From" xml:space="preserve">
+    <value>From</value>
+  </data>
+  <data name="Integration_To" xml:space="preserve">
+    <value>To</value>
+  </data>
+  <data name="Integration_ReadOnly" xml:space="preserve">
+    <value>Only Admin (IT MES) can act on messages.</value>
+  </data>
+  <data name="Integration_SelectMessage" xml:space="preserve">
+    <value>Select a message to see its payload.</value>
+  </data>
+  <data name="Integration_Col_Received" xml:space="preserve">
+    <value>Received</value>
+  </data>
+  <data name="Integration_Col_Type" xml:space="preserve">
+    <value>Type</value>
+  </data>
+  <data name="Integration_Col_Order" xml:space="preserve">
+    <value>ERP order</value>
+  </data>
+  <data name="Integration_Col_Status" xml:space="preserve">
+    <value>Status</value>
+  </data>
+  <data name="Integration_Col_Error" xml:space="preserve">
+    <value>Error</value>
+  </data>
+  <data name="Integration_Col_Result" xml:space="preserve">
+    <value>WO</value>
+  </data>
+  <data name="Integration_Col_Created" xml:space="preserve">
+    <value>Created</value>
+  </data>
+  <data name="Integration_Col_Key" xml:space="preserve">
+    <value>WO / order</value>
+  </data>
+  <data name="Integration_Col_Tries" xml:space="preserve">
+    <value>Tries</value>
+  </data>
+  <data name="Integration_Col_NextTry" xml:space="preserve">
+    <value>Next try</value>
+  </data>
+  <data name="Integration_Col_Ack" xml:space="preserve">
+    <value>ERP answer</value>
+  </data>
+  <data name="Integration_Col_Completed" xml:space="preserve">
+    <value>Completed</value>
+  </data>
+  <data name="Integration_Col_QtyGood" xml:space="preserve">
+    <value>Good</value>
+  </data>
+  <data name="Integration_Col_Confirmation" xml:space="preserve">
+    <value>Confirmation</value>
+  </data>
+  <data name="Integration_Col_GoodsIssue" xml:space="preserve">
+    <value>Goods issue</value>
+  </data>
 </root>

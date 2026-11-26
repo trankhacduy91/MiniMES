@@ -297,3 +297,11 @@ Lỗi đáng nhớ (khó tìm nguyên nhân, có bài học) để dùng khi ph�
 - **Cách tìm:** bỏ phần lọc output, chạy đúng câu lệnh và đọc thông báo lỗi; nhớ lại ghi chú M3b mục 2.1 (đã gặp ở M6 bước 9 với bảng khác).
 - **Cách sửa:** `sqlcmd -I`. Rà repo: các script đo hiệu năng đều đã có `-I`; script nào chỉ ghi bảng không có filtered index thì không ảnh hưởng.
 - **Bài học:** thêm filtered index lên một bảng đang chạy không chỉ là việc của ứng dụng: mọi job SQL Agent, script bảo trì, công cụ ETL/report ghi vào bảng đó mà chạy với `QUOTED_IDENTIFIER OFF` sẽ hỏng từ hôm đó. Ở nhà máy, trước khi thêm loại index này, hỏi "còn ai ghi vào bảng này ngoài ứng dụng?". Và script thử nghiệm không được giấu lỗi của chính nó.
+
+## 2026-11-26 — Màn hình hiện đúng, nhưng UI Automation thấy dòng rỗng (M8 bước 8, WPF)
+
+- **Triệu chứng:** khi chạy thật Interface Monitor bằng UI Automation: lọc `All`, rồi tìm `1000001` và Refresh, lưới hiện đúng 2 dòng (ảnh chụp xác nhận), nhưng qua UIA dòng `Failed` chỉ có các ô rỗng (`Item: , Column Display Index: 0`) nên script không chọn được. Dòng còn lại đọc bình thường.
+- **Nguyên nhân:** WPF giữ automation peer của từng dòng DataGrid theo **item**, tìm lại bằng `Equals`. Kiểu dòng (`InboundRow`) là `record`: lần nạp mới tạo object mới nhưng **bằng giá trị** với dòng cũ ở danh sách `All`. Dòng cũ đó nằm ngoài vùng nhìn nên DataGrid chưa từng dựng ô (virtualization) và peer của nó không có ô. WPF đưa lại đúng peer cũ đó cho dòng mới. `VirtualizedItemPattern.Realize()` cũng không cứu được.
+- **Cách tìm:** liệt kê text của mọi dòng qua UIA ngay sau thao tác hỏng, so với ảnh `PrintWindow` của chính cửa sổ: dữ liệu đúng, chỉ cây UIA cũ. Nhớ lại bài M1 "Lưới trống sau khi Save vì DTO là `record`", cùng họ lỗi.
+- **Cách sửa:** đổi `InboundRow`, `OutboundRow`, `ReconciliationRow` thành `class` (so sánh theo tham chiếu): mỗi lần nạp là object mới, peer mới. Chạy lại đúng chuỗi thao tác cũ: chọn được.
+- **Bài học:** với WPF, "bằng giá trị" của `record` lan tới cả những chỗ không nhìn thấy (peer UIA, `SelectedItem`, setter MVVM). Người nhìn màn hình không thấy lỗi, nhưng công cụ đọc màn hình và test UI tự động thì thấy. Kiểu dùng làm dòng của lưới nên là `class`; DTO bên trong vẫn là `record` được.

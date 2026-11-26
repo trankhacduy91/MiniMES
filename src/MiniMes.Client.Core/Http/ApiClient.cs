@@ -24,6 +24,10 @@ public sealed class ApiClient(HttpClient http)
     public async Task PostAsync(string url, CancellationToken ct = default)
         => (await SendCoreAsync(new HttpRequestMessage(HttpMethod.Post, url), ct)).Dispose();
 
+    // A body in, 204 out (M8: resolve an interface message with a reason).
+    public async Task PostAsync<TRequest>(string url, TRequest body, CancellationToken ct = default)
+        => (await SendCoreAsync(new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(body) }, ct)).Dispose();
+
     public async Task DeleteAsync(string url, CancellationToken ct = default)
         => (await SendCoreAsync(new HttpRequestMessage(HttpMethod.Delete, url), ct)).Dispose();
 

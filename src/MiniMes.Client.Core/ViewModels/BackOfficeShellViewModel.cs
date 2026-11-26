@@ -61,6 +61,9 @@ public partial class BackOfficeShellViewModel(ITokenStore tokens, IAuthClient au
     private Task ShowHoldsAsync() => pages.ShowAsync<HoldsViewModel>();   // M7 step 9
 
     [RelayCommand]
+    private Task ShowInterfacesAsync() => pages.ShowAsync<Integration.InterfaceMonitorViewModel>();   // M8 step 8
+
+    [RelayCommand]
     private Task ShowItemsAsync() => pages.ShowAsync<ItemListViewModel>();
 
     [RelayCommand]

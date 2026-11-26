@@ -1,0 +1,167 @@
+<UserControl x:Class="MiniMes.BackOffice.Wpf.Views.Integration.InterfaceMonitorView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:res="clr-namespace:MiniMes.Client.Core.Resources;assembly=MiniMes.Client.Core">
+    <!-- DataContext = InterfaceMonitorViewModel (spec M8 2.6, step 8). Health on top, three tabs left, the selected
+         message right with its payload and the Admin actions (reason required). The API checks role and status again. -->
+    <UserControl.Resources>
+        <Style x:Key="Label" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="Gray" />
+            <Setter Property="Margin" Value="0,6,0,2" />
+        </Style>
+        <Style x:Key="Action" TargetType="Button">
+            <Setter Property="Padding" Value="10,3" />
+            <Setter Property="Margin" Value="0,0,8,0" />
+        </Style>
+        <!-- Rule I13: an interface that has stopped must be seen before the accountants find it at month end. -->
+        <Style x:Key="HealthBar" TargetType="Border">
+            <Setter Property="Background" Value="#FFE8F5E9" />
+            <Setter Property="Padding" Value="8,4" />
+            <Setter Property="Margin" Value="0,0,0,8" />
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsPendingAlert}" Value="True">
+                    <Setter Property="Background" Value="#FFFFE0B2" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsBrokerDown}" Value="True">
+                    <Setter Property="Background" Value="#FFFFCDD2" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="AdminOnly" TargetType="FrameworkElement">
+            <Setter Property="Visibility" Value="Collapsed" />
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsAdmin}" Value="True">
+                    <Setter Property="Visibility" Value="Visible" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="ReadOnlyNote" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="Gray" />
+            <Setter Property="Margin" Value="0,8,0,0" />
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsAdmin}" Value="True">
+                    <Setter Property="Visibility" Value="Collapsed" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+    </UserControl.Resources>
+    <DockPanel Margin="12">
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+            <WrapPanel DockPanel.Dock="Right" VerticalAlignment="Center">
+                <TextBlock Text="{x:Static res:Strings.Integration_Search}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                <TextBox AutomationProperties.AutomationId="IntegrationSearch" Width="140" Margin="0,0,8,0" VerticalContentAlignment="Center"
+                         Text="{Binding Search, UpdateSourceTrigger=PropertyChanged}" />
+                <Button AutomationProperties.AutomationId="IntegrationRefresh" Content="{x:Static res:Strings.Integration_Refresh}"
+                        Command="{Binding RefreshCommand}" Style="{StaticResource Action}" Margin="0" />
+            </WrapPanel>
+            <TextBlock Text="{x:Static res:Strings.Integration_Title}" FontSize="20" FontWeight="SemiBold" />
+        </DockPanel>
+        <Border DockPanel.Dock="Top" Style="{StaticResource HealthBar}">
+            <TextBlock AutomationProperties.AutomationId="IntegrationHealth" Text="{Binding HealthText}" />
+        </Border>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageError}" Text="{Binding ErrorMessage}" AutomationProperties.AutomationId="IntegrationError" />
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource CollapsedWhenEmpty}" Text="{Binding InfoMessage}"
+                   AutomationProperties.AutomationId="IntegrationInfo" Foreground="#FF2E7D32" Margin="0,0,0,6" />
+
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="3*" />
+                <ColumnDefinition Width="2*" MinWidth="380" />
+            </Grid.ColumnDefinitions>
+
+            <TabControl Grid.Column="0" AutomationProperties.AutomationId="IntegrationTabs" SelectedIndex="{Binding SelectedTab}" Margin="0,0,12,0">
+                <TabItem Header="{x:Static res:Strings.Integration_Inbound}" AutomationProperties.AutomationId="TabInbound">
+                    <DockPanel Margin="4">
+                        <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,6">
+                            <TextBlock Text="{x:Static res:Strings.Integration_Filter}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <ComboBox AutomationProperties.AutomationId="InboundFilter" Width="150"
+                                      ItemsSource="{Binding InboundFilters}" SelectedItem="{Binding InboundFilter}" />
+                        </StackPanel>
+                        <DataGrid AutomationProperties.AutomationId="InboundList" ItemsSource="{Binding Inbound}" SelectedItem="{Binding SelectedInbound}"
+                                  AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" HeadersVisibility="Column">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_Received}" Binding="{Binding Received}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_Type}" Binding="{Binding Dto.MessageType}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_Order}" Binding="{Binding Dto.ErpOrderNo}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_Status}" Binding="{Binding Dto.Status}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_Result}" Binding="{Binding Dto.ResultRef}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_Error}" Binding="{Binding Dto.ErrorCode}" Width="*" />
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </DockPanel>
+                </TabItem>
+                <TabItem Header="{x:Static res:Strings.Integration_Outbound}" AutomationProperties.AutomationId="TabOutbound">
+                    <DockPanel Margin="4">
+                        <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,6">
+                            <TextBlock Text="{x:Static res:Strings.Integration_Filter}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <ComboBox AutomationProperties.AutomationId="OutboundFilter" Width="150"
+                                      ItemsSource="{Binding OutboundFilters}" SelectedItem="{Binding OutboundFilter}" />
+                        </StackPanel>
+                        <DataGrid AutomationProperties.AutomationId="OutboundList" ItemsSource="{Binding Outbound}" SelectedItem="{Binding SelectedOutbound}"
+                                  AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" HeadersVisibility="Column">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_Created}" Binding="{Binding Created}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_Type}" Binding="{Binding Dto.MessageType}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_Key}" Binding="{Binding Dto.AggregateKey}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_Status}" Binding="{Binding Dto.Status}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_Tries}" Binding="{Binding Dto.Attempts}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_NextTry}" Binding="{Binding NextTry}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_Ack}" Binding="{Binding Dto.AckCode}" Width="*" />
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </DockPanel>
+                </TabItem>
+                <TabItem Header="{x:Static res:Strings.Integration_Reconciliation}" AutomationProperties.AutomationId="TabReconciliation">
+                    <DockPanel Margin="4">
+                        <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,6">
+                            <TextBlock Text="{x:Static res:Strings.Integration_From}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <DatePicker AutomationProperties.AutomationId="ReconciliationFrom" SelectedDate="{Binding FromDate}" Margin="0,0,8,0" />
+                            <TextBlock Text="{x:Static res:Strings.Integration_To}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <DatePicker AutomationProperties.AutomationId="ReconciliationTo" SelectedDate="{Binding ToDate}" />
+                        </StackPanel>
+                        <DataGrid AutomationProperties.AutomationId="ReconciliationList" ItemsSource="{Binding Reconciliation}"
+                                  AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" HeadersVisibility="Column">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="WO" Binding="{Binding Dto.WoNo}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_Order}" Binding="{Binding Dto.ErpOrderNo}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_Completed}" Binding="{Binding Completed}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_QtyGood}" Binding="{Binding Dto.QtyGood}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_GoodsIssue}" Binding="{Binding Dto.GoodsIssueStatus}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_Confirmation}" Binding="{Binding Dto.ConfirmationStatus}" />
+                                <DataGridTextColumn Header="{x:Static res:Strings.Integration_Col_Ack}" Binding="{Binding Dto.AckCode}" Width="*" />
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </DockPanel>
+                </TabItem>
+            </TabControl>
+
+            <!-- The selected message -->
+            <DockPanel Grid.Column="1">
+                <StackPanel DockPanel.Dock="Top">
+                    <TextBlock AutomationProperties.AutomationId="IntegrationDetailTitle" Text="{Binding DetailTitle}" FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap" />
+                    <TextBlock AutomationProperties.AutomationId="IntegrationDetailStatus" Text="{Binding DetailStatus}" Margin="0,2,0,0" />
+                    <TextBlock AutomationProperties.AutomationId="IntegrationDetailError" Text="{Binding DetailError}" Style="{StaticResource CollapsedWhenEmpty}"
+                               Foreground="#FFC62828" TextWrapping="Wrap" Margin="0,4,0,0" />
+                    <TextBlock AutomationProperties.AutomationId="IntegrationDetailManual" Text="{Binding DetailManual}" Style="{StaticResource CollapsedWhenEmpty}"
+                               Foreground="Gray" TextWrapping="Wrap" Margin="0,4,0,0" />
+                </StackPanel>
+                <StackPanel DockPanel.Dock="Bottom" Style="{StaticResource AdminOnly}">
+                    <TextBlock Text="{x:Static res:Strings.Integration_Reason}" Style="{StaticResource Label}" />
+                    <TextBox AutomationProperties.AutomationId="IntegrationReason" Text="{Binding Reason, UpdateSourceTrigger=PropertyChanged}" />
+                    <WrapPanel Margin="0,8,0,0">
+                        <Button AutomationProperties.AutomationId="IntegrationReprocess" Content="{x:Static res:Strings.Integration_Reprocess}"
+                                Command="{Binding ReprocessCommand}" Style="{StaticResource Action}" />
+                        <Button AutomationProperties.AutomationId="IntegrationResend" Content="{x:Static res:Strings.Integration_Resend}"
+                                Command="{Binding ResendCommand}" Style="{StaticResource Action}" />
+                        <Button AutomationProperties.AutomationId="IntegrationResolve" Content="{x:Static res:Strings.Integration_Resolve}"
+                                Command="{Binding ResolveCommand}" Style="{StaticResource Action}" />
+                    </WrapPanel>
+                </StackPanel>
+                <TextBlock DockPanel.Dock="Bottom" Text="{x:Static res:Strings.Integration_ReadOnly}" Style="{StaticResource ReadOnlyNote}" />
+                <TextBlock DockPanel.Dock="Top" Text="{x:Static res:Strings.Integration_Payload}" Style="{StaticResource Label}" />
+                <TextBox AutomationProperties.AutomationId="IntegrationPayload" Text="{Binding Payload, Mode=OneWay}" IsReadOnly="True"
+                         FontFamily="Consolas" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" TextWrapping="NoWrap" />
+            </DockPanel>
+        </Grid>
+    </DockPanel>
+</UserControl>
