@@ -14,6 +14,7 @@ Mỗi quyết định ghi theo khung ADR (Architecture Decision Record): bối c
 | [ADR-008](#adr-008-dữ-liệu-máy-đi-qua-mqtt-hợp-đồng-chung-cho-mọi-giao-thức) | Dữ liệu máy đi qua MQTT, hợp đồng chung cho mọi giao thức | 10/2026 |
 | [ADR-009](#adr-009-edge-gateway-tự-viết-opc-ua-subscription-modbus-polling-outbox-sqlite-luôn-bật) | Edge Gateway tự viết: OPC UA subscription, Modbus polling, outbox SQLite luôn bật | 10/2026 |
 | [ADR-010](#adr-010-đóng-gói-đi-qua-route-check-đếm-thùng-bằng-update-có-điều-kiện-hold-của-thùngpallet-là-suy-ra) | Đóng gói đi qua route check, đếm thùng bằng UPDATE có điều kiện, Hold của thùng/pallet là suy ra | 11/2026 |
+| [ADR-011](#adr-011-tích-hợp-erp-qua-rabbitmq-transactional-outbox-inbox-và-ack-nghiệp-vụ) | Tích hợp ERP qua RabbitMQ: Transactional Outbox, Inbox và ACK nghiệp vụ | 11/2026 |
 
 ---
 
@@ -239,3 +240,29 @@ PLC ──OPC UA subscription / Modbus FC03 polling──▶ driver ─▶ Chann
 - *Cột `IsOnHold` trên thùng/pallet:* thành hai nguồn sự thật. Mỗi lần Hold, Release hay unpack đều phải đồng bộ, và sẽ có lúc lệch.
 
 **Đánh đổi / giới hạn.** `EXISTS` tốn hơn đọc một cột. Ở quy mô vài nghìn thùng mỗi ngày, có index `CartonSerials(CartonId, UnpackedAt)`, thì không đáng kể. Một serial bị Hold đúng vào khoảnh khắc ship thì không được chặn (Hold nằm trên dòng `Serial`); M7 xử lý trường hợp này bằng NCR. Mỗi thùng chỉ thuộc một WO; nếu muốn gom thùng lẻ của nhiều WO thì bỏ ràng buộc WO, giữ ràng buộc Item. Số thùng/pallet dùng SEQUENCE riêng; khi khách yêu cầu nhãn GS1 SSCC thì chỉ cần thay `PackingNumberFormat`.
+
+---
+
+## ADR-011: Tích hợp ERP qua RabbitMQ: Transactional Outbox, Inbox và ACK nghiệp vụ
+
+**Bối cảnh.** ERP (Level 4) phát lệnh sản xuất xuống; MES (Level 3) báo lên sản lượng (confirmation) và vật tư đã tiêu hao (goods issue, GI) khi WO hoàn thành (M8). Đây là tiền và tồn kho: một confirmation mất thì kho thành phẩm của ERP thiếu, gửi hai lần thì thừa. Hai hệ không chung database, không chung transaction, và không cùng lúc sống: ERP bảo trì cuối tuần, broker có thể restart, mạng có thể đứt. Ngoài lỗi kỹ thuật còn lỗi nghiệp vụ: ERP gửi mã hàng MES chưa có, kỳ kế toán đã khóa. Hợp đồng message ở [`docs/erp-interface.md`](docs/erp-interface.md).
+
+**Quyết định.**
+
+1. **Hai hệ nói chuyện qua RabbitMQ**, không gọi API của nhau. Mỗi chiều một exchange `direct` (`erp.out`, `mes.out`), queue `durable`, message `Persistent`, mỗi queue nhận có DLQ. Bên nào đang tắt thì message nằm chờ trong queue. Cả MES lẫn MockErp khai báo **toàn bộ** topology khi khởi động (`ErpTopology` trong Contracts), vì exchange chưa có queue bind sẽ bỏ message.
+2. **Chiều lên: Transactional Outbox.** Handler Complete WO (và scan cuối tự hoàn thành) phát `WorkOrderCompleted`; handler của nó thêm dòng `OutboxMessages` (GI trước, confirmation sau) **trong cùng `SaveChanges`/transaction** với trạng thái WO. Không có lệnh gửi mạng nào trong use case. `OutboxDispatcher` (BackgroundService) đọc dòng `Pending` đến hạn, publish có **publisher confirm**, rồi mới ghi `Sent`. Process chết giữa hai bước thì lượt sau gửi lại cùng `MessageId`.
+3. **Chiều xuống: Inbox + khóa nghiệp vụ unique.** Consumer ack thủ công. Mỗi message được insert vào `InboxMessages` (PK `MessageId`) trước khi xử lý; trùng PK = đã nhận, bỏ qua. Lệnh ERP thành WO `Draft` có `ExternalRef`, filtered unique index `UX_WorkOrders_LiveExternalRef` chặn hai WO hiệu lực cho một lệnh. Hai lớp chặn hai nguyên nhân: broker giao lại (cùng ID) và ERP gửi trùng lệnh (ID mới).
+4. **ACK nghiệp vụ tách khỏi ack của broker.** `Sent` = broker đã nhận; `Acknowledged`/`Rejected` = ERP đã xử lý và trả `ErpAck` kèm mã lỗi (`PERIOD_CLOSED`…). Ngược lại, MES trả `ErpAck Rejected` khi từ chối lệnh (`NO_APPROVED_BOM`…). Đối soát chỉ tin `Acknowledged`.
+5. **Lỗi kỹ thuật và lỗi dữ liệu đi hai đường.** Lỗi kỹ thuật (broker tắt, DB timeout): Outbox thử lại theo `RetryBackoff` (hàm thuần ở Domain, lịch lưu ở `NextAttemptAt` trong DB, hết `MaxAttempts` thì `Failed`); consumer requeue. Lỗi dữ liệu: **không** requeue (sẽ lặp vô hạn), mà lưu Inbox `Failed` + ack broker, người sửa master data rồi Reprocess từ payload đã lưu. Message không đọc được → DLQ.
+6. **Thứ tự theo WO, không toàn cục.** Dispatcher không gửi message của một WO khi message `Id` nhỏ hơn của cùng WO chưa đi (GI phải tới trước confirmation để ERP tính giá thành); WO khác không bị kẹt theo.
+7. **Interface Monitor là một phần của tính năng.** Health (số `Pending`, tuổi `Pending` cũ nhất, broker), Reprocess/Resend/Resolve chỉ Admin, có lý do, audit qua 4 cột `LastManual*`; đối soát theo WO.
+
+**Phương án đã loại.**
+- *MES gọi thẳng REST API của ERP:* ERP chết thì MES phải tự giữ hàng đợi và tự retry, tức là vẫn phải làm outbox, cộng thêm phụ thuộc vào thời gian sống của ERP ngay trong request của người dùng.
+- *Bảng trung gian (interface table) trong DB của một bên:* phổ biến ngoài đời và dễ debug bằng SQL, nhưng hai hệ phụ thuộc schema của nhau, phải tự làm polling, khóa, dọn dữ liệu. Ý tưởng outbox/inbox phía MES dùng lại nguyên được nếu nhà máy đã có chuẩn này.
+- *Publish ngay trong handler, trước hoặc sau commit:* publish rồi commit lỗi → ERP ghi sổ WO chưa hoàn thành; commit rồi publish, process chết giữa chừng → mất message.
+- *Transaction phân tán (MSDTC):* RabbitMQ không tham gia, và nặng nề cho bài toán này.
+- *Retry bằng Polly trong bộ nhớ:* restart là mất lịch retry, Monitor không thấy message đang chờ.
+- *Coi "publish thành công" là xong:* không biết ERP từ chối vì khóa kỳ hay sai mã.
+
+**Đánh đổi / giới hạn.** Giao **ít nhất một lần**, không phải đúng một lần: đúng một lần là **hiệu ứng**, nhờ bên nhận khử trùng theo `MessageId` (MES: Inbox; ERP: `ProcessedMessages`). Test đầu-cuối chứng minh bằng cách ép gửi trùng thật và đếm số lần ghi sổ. Thêm một thành phần phải vận hành (broker) và hai bảng phải dọn dần. Dispatcher chỉ chạy một instance; scale ngang API thì cần claim dòng (`UPDLOCK, READPAST`). Gửi một lần khi WO Completed: lệnh chạy nhiều ngày mà ERP cần WIP thì phải chuyển sang confirmation từng phần, lũy kế. Mã line ERP phải trùng `Line.Code` của MES (chưa có bảng ánh xạ). Bảng quyết định đầy đủ ở [`spec/module-08-erp-integration.md`](spec/module-08-erp-integration.md) mục 4.

@@ -426,9 +426,9 @@ DoD bổ sung: file Excel có 1 dòng sai mã UoM → không import dòng nào, 
 | 8 | [module-06-material-traceability.md](module-06-material-traceability.md) | 28 |
 | 9 | [module-03b-packing.md](module-03b-packing.md) **[MỚI]** | 10 |
 | 10 | [module-07-quality.md](module-07-quality.md) | 33 |
-| 11 (P2) | [module-08-erp-integration.md](module-08-erp-integration.md) | 20 |
+| 11 (P2) | [module-08-erp-integration.md](module-08-erp-integration.md) (xong) | 20 |
 
-Mỗi file có đầu trang "Cập nhật theo spec-v2" tóm tắt phần đổi; mọi chỗ đổi trong thân bài đánh dấu **[v2]**. M3b làm sau M6 dù đánh số 3b, vì truy xuất xuôi của M6 và Hold của M7 dùng dữ liệu đóng gói, còn bản thân M3b chỉ cần M2–M3. M8 có file chi tiết (mục 0 của file liệt kê package/project mới cần duyệt trước khi code); M10 chưa có (P2).
+Mỗi file có đầu trang "Cập nhật theo spec-v2" tóm tắt phần đổi; mọi chỗ đổi trong thân bài đánh dấu **[v2]**. M3b làm sau M6 dù đánh số 3b, vì truy xuất xuôi của M6 và Hold của M7 dùng dữ liệu đóng gói, còn bản thân M3b chỉ cần M2–M3. M8 có file chi tiết và **đã làm xong (26/11/2026)**: mục 0 của file (package/project mới) đã được duyệt hết; chỗ làm khác spec ghi ở phần "Đã làm" của từng bước, quyết định chính ở ADR-011 (`ARCHITECTURE.md`). M10 chưa có (P2).
 
 ## B12. Việc tiếp theo
 

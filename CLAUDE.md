@@ -16,7 +16,7 @@ Rule dự án cho Claude Code. Đọc file này trước mọi task; khi rule �
 
 - Spec mâu thuẫn hoặc thiếu → **hỏi user**, không tự đoán rồi code.
 - Muốn làm khác spec (đổi thiết kế, thêm thư viện, thêm bảng) → đề xuất trước, user duyệt mới làm, rồi cập nhật lại file spec tương ứng.
-- **Ngoài phạm vi, không làm** (B10): Gantt, M9, CAPA, calibration, kiosk offline. M8, M10 là P2, chưa có spec chi tiết.
+- **Ngoài phạm vi, không làm** (B10): Gantt, M9, CAPA, calibration, kiosk offline. M10 là P2, chưa có spec chi tiết (M8 đã làm xong, spec `module-08-erp-integration.md`).
 - Thứ tự module: M0 → M1 → M2 → M3 → M4 → M4b → M5 → M6 → **M3b** → M7 (M3b làm sau M6).
 
 ## 3. Stack

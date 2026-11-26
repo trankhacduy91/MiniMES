@@ -2,9 +2,9 @@
 
 [![ci](https://github.com/trankhacduy91/MiniMES/actions/workflows/ci.yml/badge.svg)](https://github.com/trankhacduy91/MiniMES/actions/workflows/ci.yml)
 
-Hệ thống điều hành sản xuất (MES) thu nhỏ cho một nhà máy lắp ráp điện tử: Work Order, truy xuất serial/lot, OEE, chất lượng, kết nối máy qua MQTT / OPC UA / Modbus. Đây là dự án học để chuyển sang vị trí **IT MES**; spec chi tiết ở [`spec/`](spec/), quyết định kiến trúc ở [`ARCHITECTURE.md`](ARCHITECTURE.md).
+Hệ thống điều hành sản xuất (MES) thu nhỏ cho một nhà máy lắp ráp điện tử: Work Order, truy xuất serial/lot, OEE, chất lượng, kết nối máy qua MQTT / OPC UA / Modbus, tích hợp ERP qua RabbitMQ. Đây là dự án học để chuyển sang vị trí **IT MES**; spec chi tiết ở [`spec/`](spec/), quyết định kiến trúc ở [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
-**Stack:** .NET 10 (LTS) · ASP.NET Core (Controller) · EF Core 10 + SQL Server 2022 · WPF (MVVM, CommunityToolkit.Mvvm) · Serilog · JWT · xUnit + Testcontainers · Docker Compose (SQL Server, Mosquitto) · GitHub Actions.
+**Stack:** .NET 10 (LTS) · ASP.NET Core (Controller) · EF Core 10 + SQL Server 2022 · WPF (MVVM, CommunityToolkit.Mvvm) · Serilog · JWT · xUnit + Testcontainers · Docker Compose (SQL Server, Mosquitto, RabbitMQ) · GitHub Actions.
 
 **License thư viện:** MediatR được ghim ở **12.x** (Apache 2.0); từ v13 MediatR chuyển sang license thương mại (có bản Community cần đăng ký key), nên không nâng cấp. Test `MediatR_stays_on_version_12` chặn việc vô tình nâng. FluentValidation, ClosedXML: Apache 2.0 / MIT.
 
@@ -18,14 +18,15 @@ Hệ thống điều hành sản xuất (MES) thu nhỏ cho một nhà máy lắ
 - **M6 (vật tư & truy xuất) xong:** nhập reel có nhãn ZPL, IQC theo supplier lot, nạp vật tư có kiểm tra đúng item/trạm/hạn/Hold và cảnh báo FIFO (supervisor duyệt có ghi vết); scan OK ghi `SerialComponents` và trừ lot trong cùng transaction (thiếu reel thì chặn scan); linh kiện thay ở Repair cũng vào hồ sơ; truy xuất ngược/xuôi bằng recursive CTE qua genealogy, xuất Excel, Hold all (M7); đo trên 5 triệu dòng (xuôi 12.500 serial ~100 ms). Xem [mục Material & traceability](#material--traceability-m6).
 - **M3b (đóng gói) xong:** board → thùng → pallet → giao hàng; pack đi qua route check trong cùng transaction với việc vào thùng; số lượng thùng/pallet đúng cả khi đồng thời (UPDATE có điều kiện + filtered unique index, có test đột biến); Hold của thùng/pallet suy ra từ serial, pallet có hàng Hold không ship được; nhãn thùng/pallet ZPL; Kiosk Packing hai chế độ, supervisor duyệt bằng quẹt thẻ; truy xuất xuôi (M6) cho biết board đang ở thùng/pallet nào, đã giao chưa. Xem [mục Packing](#packing-m3b) và [ADR-010](ARCHITECTURE.md).
 - **M7 (chất lượng) xong:** SPC I-MR (số đo trạm test + tự động từ nhiệt độ lò reflow), 3 rule Western Electric có chống alert trùng, control chart OxyPlot cập nhật qua SignalR; NCR 4 trạng thái có tách người đề xuất/người duyệt; FAI mở cổng chạy hàng loạt sau khi QC chấm phiếu có 3 kiểm tự động; Hold/Release xuyên module (lot + mọi board làm từ nó, thùng/pallet, khoảng thời gian qua máy) ghi set-based trong một transaction, chặn ở scan, nạp reel, giao hàng; test đua Hold với scan. Xem [mục Quality](#quality-m7).
-- M8, M10 (P2) chưa có spec chi tiết; xem [lộ trình](spec/spec-v2.md).
+- **M8 (tích hợp ERP, P2) xong:** ERP giả (`MiniMes.MockErp`, sổ SQLite) phát lệnh sản xuất qua RabbitMQ → WO Draft có `ExternalRef`; Inbox khử trùng theo `MessageId` + filtered unique index chặn ERP gửi trùng lệnh; lệnh sai bị từ chối kèm mã lỗi, sửa master data rồi Reprocess; WO Completed → GI + confirmation qua Transactional Outbox (cùng transaction với WO), dispatcher có publisher confirm, lịch thử lại lưu DB, đúng thứ tự theo WO; ACK nghiệp vụ từ ERP (khóa kỳ → `Rejected` → Resend); Interface Monitor + đối soát trên BackOffice; test đầu-cuối tắt RabbitMQ giữa chừng và ép gửi trùng: ERP vẫn ghi sổ đúng một lần. Xem [mục ERP integration](#erp-integration-m8) và [ADR-011](ARCHITECTURE.md#adr-011-tích-hợp-erp-qua-rabbitmq-transactional-outbox-inbox-và-ack-nghiệp-vụ).
+- M10 (P2) chưa có spec chi tiết; xem [lộ trình](spec/spec-v2.md).
 
 ## Kiến trúc
 
 Theo các tầng ISA-95; MES nằm ở Level 3, giữa ERP (Level 4) và máy (Level 0–2).
 
 ```
- L4  ERP (ngoài phạm vi)
+ L4  ERP: MiniMes.MockErp (M8) ◀── RabbitMQ: lệnh xuống; sản lượng, tiêu hao lên ──▶ API
  ──────────────────────────────────────────────────────────────────────────
  L3  MiniMes.Api (.NET 10, modular monolith) ─────────── SQL Server 2022
        ▲ REST + JWT (SignalR từ M4)                 ▲ MQTT subscribe (M4)
@@ -477,6 +478,70 @@ Test tự động: `tests/MiniMes.IntegrationTests/Gateway/GatewayEndToEndTests.
 
 Điểm đáng nói khi phỏng vấn: vì sao có gateway (MES chỉ hiểu một hợp đồng; thêm S7/MC Protocol = thêm một driver), subscription vs polling, outbox luôn bật + xóa sau PUBACK + `msgId` cố định (ít nhất một lần + idempotent), Offline ≠ Down ≠ gateway chết, sự cố "2 tỷ sản phẩm" do thứ tự word Modbus. Ghi chú học từng bước: [`docs/learning/M4b-*`](docs/learning/).
 
+## ERP integration (M8)
+
+![Interface Monitor: lệnh ERP bị từ chối vì model chưa có BOM/routing approved, kèm payload](docs/images/m8-inbound-failed.png)
+
+ERP (Level 4) giữ đơn hàng, tồn kho, giá thành; MES (Level 3) giữ những gì xảy ra trên line. Hai bên trao đổi qua RabbitMQ ([ADR-011](ARCHITECTURE.md#adr-011-tích-hợp-erp-qua-rabbitmq-transactional-outbox-inbox-và-ack-nghiệp-vụ); hợp đồng message và mã lỗi ở [`docs/erp-interface.md`](docs/erp-interface.md)). Không có ERP thật: `MiniMes.MockErp` là một console đóng vai key user ERP, có sổ SQLite riêng.
+
+```
+ MiniMes.MockErp                        RabbitMQ (profile erp)                      MiniMes.Api
+ order / cancel ──────▶ erp.out ──[mes.erp-in]──▶ ErpInboundConsumer ─▶ Inbox ─▶ WO Draft (ExternalRef)
+                                    (không đọc được ─▶ mes.erp-in.dlq)      └▶ lệnh sai: ErpAck Rejected
+ ghi sổ GI, nhập kho ◀──[erp.mes-in]── mes.out ◀── OutboxDispatcher ◀── Outbox (cùng transaction với WO Completed)
+ ErpAck Accepted/Rejected ─▶ erp.out ──[mes.erp-ack]──▶ dòng Outbox: Acknowledged / Rejected
+```
+
+Interface **tắt mặc định** (`Erp:Enabled = false`): khi tắt, MES chạy như trước M8 và không ghi dòng Outbox nào.
+
+**Chạy trên máy dev** (sau phần [Chạy lần đầu](#chạy-lần-đầu)):
+
+1. Bật thêm RabbitMQ: `docker compose --profile erp up -d`, chờ `mes-rabbitmq` là `healthy` (`docker compose --profile erp ps`). Management UI: http://localhost:15672, đăng nhập bằng `RABBITMQ_USER` / `RABBITMQ_PASSWORD` trong `.env` (không đặt thì mặc định dev là `minimes` / `ChangeMe-Rabbit1`).
+2. Mật khẩu RabbitMQ cho API và MockErp (user-secrets, không nằm trong repo):
+   ```bash
+   dotnet user-secrets set "Erp:RabbitMq:Password" "<RABBITMQ_PASSWORD>" --project src/MiniMes.Api
+   dotnet user-secrets set "RabbitMq:Password" "<RABBITMQ_PASSWORD>" --project src/MiniMes.MockErp
+   ```
+3. Chạy API **có bật interface**: `dotnet run --project src/MiniMes.Api --launch-profile http -- --Erp:Enabled=true`. Log có dòng `ERP interface connected to RabbitMQ`. Broker tắt thì API vẫn chạy và tự nối lại.
+4. Chạy ERP giả (terminal khác): `dotnet run --project src/MiniMes.MockErp`, gõ `help`. Sổ là file `mockerp.db` trong thư mục build (`bin/Debug/net10.0`); xóa file là có ERP trống.
+
+| Lệnh MockErp | Làm gì |
+| --- | --- |
+| `order <item> <qty> <line> [uom] [priority]` | Phát lệnh sản xuất, ví dụ `order PCB-A 5 L1` (đơn vị mặc định `PCS`). ERP giả không kiểm tra gì, để thử validation của MES: `order PCB-A 12.5 L1`, `order XYZ 10 L9 EA` |
+| `cancel <orderNo> [lý do]` | Hủy lệnh (MES trả `CANNOT_CANCEL` nếu WO đã chạy) |
+| `resend <orderNo>` / `resend-new <orderNo>` | Gửi lại cùng `MessageId` (MES bỏ qua) / với `MessageId` mới, như lỗi của ERP (MES từ chối `ORDER_ALREADY_EXISTS`) |
+| `period close` / `period open` | Khóa / mở kỳ kế toán: khi khóa, mọi GI và confirmation bị trả `Rejected PERIOD_CLOSED` |
+| `orders`, `stock` | Lệnh và câu trả lời của MES; tồn kho theo item và lot (GI trừ, confirmation cộng) |
+
+**Thử một vòng lệnh → sản lượng** (API, MockErp, BackOffice đang chạy):
+
+1. MockErp: `order PCB-A 5 L1`. BackOffice, `admin`, menu **ERP interface**, tab **From ERP**: lệnh `Processed` kèm số WO. Menu **Work orders** có WO `Draft` đó. Lệnh đúng thì ERP không nhận ACK; chỉ lệnh bị từ chối mới có ACK `Rejected` kèm mã (MockErp `orders` hiện ghi chú).
+2. Planner kiểm tra rồi **Release**. MES không tự release lệnh ERP: người ở xưởng quyết định khi nào line sẵn sàng.
+3. Chạy WO. Board đầu tiên là mẫu FAI: operator scan nó qua từng trạm trên Kiosk (`--StationCode=L1-SMT-01`, rồi `L1-ASM-01`, `L1-TEST-01`, `L1-PACK-01`); simulator `--auto-operator` bỏ qua WO đang chờ FAI. Chạy cả lô cần đủ điều kiện như kịch bản demo: reel đã qua IQC và được nạp ở SMT ([Material](#material--traceability-m6)), số đo ở trạm Test, QC Pass FAI ([Quality](#quality-m7)); sau đó `dotnet run --project src/MiniMes.MachineSimulator -- --auto-operator` scan phần còn lại.
+   **Đường ngắn chỉ để thử interface:** chạy API thêm `--Material:EnforceLoadedMaterial=false` (bỏ cổng vật tư; GI sẽ không có dòng nào, và phiếu FAI đỏ mục BOM nên không Pass được), scan board mẫu qua 4 trạm, rồi `sup01` bấm **Complete** trên WO với lý do: WO hoàn thành thiếu, yield = 1.
+4. WO `Completed` → vài giây sau MockErp in `Booked` cho GI rồi confirmation; `stock` có dòng `PCB-A` với lot = số WO; `orders` hiện `Confirmed yield … scrap …`. Tab **To ERP**: hai dòng `Acknowledged`.
+5. Thử lỗi nghiệp vụ: `period close`, làm thêm một WO → hai dòng `Rejected PERIOD_CLOSED` ở tab **To ERP** (lọc `NeedsAttention`), tab **Reconciliation** liệt kê WO đó. `period open` → chọn dòng, nhập lý do, **Resend** → `Acknowledged`, đối soát báo hai bên khớp.
+
+**ERP interface** (BackOffice; `Admin`, `Planner`, `Supervisor` được xem, chỉ `Admin` thao tác). Thanh health: số message chờ, tuổi message chờ lâu nhất (cam khi quá `Erp:PendingAlertMinutes`), đỏ khi mất broker. Chọn một dòng để xem lỗi, payload và lần thao tác tay gần nhất.
+- **From ERP:** lệnh từ ERP. **Reprocess** sau khi sửa master data: chạy lại đúng logic nhận lệnh trên payload đã lưu, ERP không phải gửi lại.
+- **To ERP:** GI, confirmation, ACK. **Resend** gửi lại cùng `MessageId`.
+- **Reconciliation:** WO hoàn thành trong khoảng ngày mà GI/confirmation chưa được ERP chấp nhận, hoặc chưa từng gửi (hoàn thành lúc interface tắt).
+- **Mark resolved:** message đã xử lý ngoài hệ thống (ví dụ bản gửi trùng). Mọi thao tác tay cần lý do và được audit.
+
+![Đối soát: WO bị ERP từ chối vì khóa kỳ, trước khi Resend](docs/images/m8-reconciliation-before.png)
+
+| Việc | API |
+| --- | --- |
+| Health | `GET /api/integration/health` |
+| Danh sách | `GET /api/integration/inbox`, `GET /api/integration/outbox` `?status=All\|NeedsAttention\|<trạng thái>&search=<số lệnh hoặc WO>` |
+| Payload | `GET /api/integration/messages/{messageId}` |
+| Thao tác (Admin) | `POST /api/integration/inbox/{id}/reprocess`, `outbox/{id}/resend`, `messages/{id}/resolve` `{ reason }` |
+| Đối soát | `GET /api/integration/reconciliation?from=&to=` |
+
+Test tự động: `tests/MiniMes.IntegrationTests/Erp/ErpEndToEndTests.cs` chạy RabbitMQ thật (Testcontainers) + MockErp thật trong process. Lệnh thành WO trong < 5 s. **Dừng container RabbitMQ**, hoàn thành WO, bật lại: GI + confirmation tới ERP đúng một lần mỗi loại. Ép gửi lại cùng `MessageId`, và "chết" ngay sau khi broker xác nhận: ERP vẫn chỉ ghi sổ một lần. Message hỏng vào DLQ mà không chặn message sau. Khóa kỳ → Resend → ghi sổ. Đã thử đột biến cho thứ tự GI trước confirmation, transaction SQLite của MockErp, và lần thử lại khi hai message cùng lệnh tới cùng lúc: bỏ đi thì test đỏ.
+
+Điểm đáng nói khi phỏng vấn: 5 vấn đề của một interface (hợp đồng dữ liệu, không mất, không trùng, lỗi nghiệp vụ, giám sát); vì sao không publish ngay trong handler (Transactional Outbox); "exactly-once" là hiệu ứng nhờ at-least-once + bên nhận idempotent; `Sent` khác `Acknowledged`; lỗi dữ liệu không requeue mà lưu lại để Reprocess. Câu hỏi tự kiểm tra ở [spec M8 mục 5](spec/module-08-erp-integration.md#5-hoàn-thành-module).
+
 ## Performance
 
 Scan qua API, SQL Server 2022 trong Docker, `ScanLogs` **10 triệu dòng**, 8 luồng song song, máy i5-12400F / 16 GB / SSD. Chi tiết, plan và cách chạy lại ở [`docs/perf.md`](docs/perf.md).
@@ -507,7 +572,7 @@ Truy xuất (M6), `SerialComponents` **5 triệu dòng**:
 
 ```bash
 dotnet test tests/MiniMes.UnitTests          # nhanh, không cần Docker: Domain, ViewModel, ApiClient, luật kiến trúc
-dotnet test tests/MiniMes.IntegrationTests   # cần Docker: Testcontainers bật SQL Server (+ Mosquitto cho test MQTT và gateway), test xong tự xóa
+dotnet test tests/MiniMes.IntegrationTests   # cần Docker: Testcontainers bật SQL Server (+ Mosquitto cho test MQTT và gateway, RabbitMQ cho test ERP), test xong tự xóa
 ```
 
 Integration test chạy API ở môi trường `Testing`: tự `MigrateAsync()` + seed trên DB mới, secret lấy từ biến môi trường (không đọc user-secrets). Docker không chạy thì test **fail**, không bị bỏ qua. CI (GitHub Actions) chạy cả hai, cộng build 2 app WPF trên Windows.
@@ -536,6 +601,9 @@ Giới hạn: db_owner/sysadmin vẫn có thể `DISABLE TRIGGER` hoặc `TRUNCA
 | `dotnet ef` báo `NETSDK1004 ... project.assets.json not found` | Chưa build/restore: chạy `dotnet build` trước (bước 4) |
 | Hai bản clone trên cùng máy "đụng" cấu hình | User-secrets gắn theo `UserSecretsId` trong `.csproj`, nên mọi bản clone trên một máy dùng chung connection string và `Jwt:Key` |
 | App WPF: "Cannot reach server" | API chưa chạy, hoặc `ApiBaseUrl` trong `appsettings.json` sai cổng |
+| MockErp dừng ngay, báo thiếu `RabbitMq:Password` | Chưa đặt user-secrets cho MockErp (mục [ERP integration](#erp-integration-m8), bước 2) |
+| Gõ `order` trong MockErp mà MES không có WO | API chạy thiếu `--Erp:Enabled=true` (mặc định tắt), hoặc sai mật khẩu RabbitMQ (log API báo lỗi kết nối). Lệnh vẫn nằm chờ trong queue `mes.erp-in`; chạy lại API đúng cấu hình là nhận |
+| `sqlcmd` sửa `WorkOrders` báo lỗi `QUOTED_IDENTIFIER` | Bảng có filtered index (M8): chạy `sqlcmd -I`. Chi tiết ở [`docs/incidents.md`](docs/incidents.md) |
 
 ## Cấu trúc repo
 
@@ -550,9 +618,10 @@ src/MiniMes.BackOffice.Wpf  app văn phòng
 src/MiniMes.Kiosk.Wpf       app trạm
 src/MiniMes.MachineSimulator giả lập máy: MQTT, OPC UA server (lò reflow), Modbus slave (máy dán keo), vai trạm scan
 src/MiniMes.EdgeGateway     edge gateway: OPC UA + Modbus → MQTT, outbox SQLite (Worker Service / Windows Service)
+src/MiniMes.MockErp         ERP giả (console): phát lệnh sản xuất, ghi sổ GI/confirmation qua RabbitMQ, sổ SQLite
 docker/                     mosquitto.conf, Dockerfile của simulator và gateway
 tests/                      unit test, integration test (Testcontainers)
 spec/                       spec dự án và từng module
 scripts/                    seed 10 triệu ScanLog / 5 triệu SerialComponent, đo SQL các phương án index, benchmark API scan (docs/perf.md)
-docs/                       ERD master data, SOP mẫu, file import mẫu, perf.md, incidents.md (lỗi đáng nhớ và bài học)
+docs/                       ERD master data, SOP mẫu, file import mẫu, perf.md, erp-interface.md (hợp đồng message ERP), incidents.md (lỗi đáng nhớ và bài học)
 ```
