@@ -72,8 +72,13 @@ public static class DependencyInjection
         if (config.GetValue(MiniMes.Application.Integration.ErpOptions.SectionName + ":" + nameof(MiniMes.Application.Integration.ErpOptions.Enabled), false))
         {
             services.AddSingleton<Integration.RabbitMqConnection>();
+            services.AddSingleton<MiniMes.Application.Integration.IErpBrokerStatus>(sp => sp.GetRequiredService<Integration.RabbitMqConnection>());
+            services.AddSingleton<MiniMes.Application.Integration.IErpPublisher, Integration.RabbitMqErpPublisher>();
+            services.AddScoped<MiniMes.Application.Integration.OutboxDispatchService>();
             services.AddHostedService<Integration.ErpInboundConsumer>();
+            services.AddHostedService<Integration.OutboxDispatcher>();
         }
+        else services.AddSingleton<MiniMes.Application.Integration.IErpBrokerStatus, Integration.NoErpBroker>();
         // [v2] M7 2.3b: off in Testing, the tests call the sampler with a FakeTimeProvider (like the OEE job).
         if (config.GetValue(SpcOptions.SectionName + ":" + nameof(SpcOptions.SamplerEnabled), true))
             services.AddHostedService<ProcessSpcSampler>();

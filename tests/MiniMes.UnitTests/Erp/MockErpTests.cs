@@ -226,6 +226,19 @@ public sealed class MockErpTests : IAsyncLifetime
         Assert.Equal("ITEM_NOT_FOUND: Item PCB-X does not exist in the MES.", order.MesNote);
     }
 
+    // Found in the step 6 run: the MES text already reads "CODE: text; CODE: text".
+    [Fact]
+    public async Task A_note_from_the_mes_does_not_repeat_the_code()
+    {
+        var made = await Orders().ReleaseAsync("PCB-B", 150m, "L1", "EA", 3, default);
+        const string text = "NO_APPROVED_BOM: Item PCB-B has no approved BOM in effect.; UOM_MISMATCH: Unit 'EA' does not match.";
+
+        await Processor().HandleAsync(ErpEnvelope.Wrap(new ErpAck(made.MessageId, ErpAckResults.Rejected, ErpErrorCodes.NoApprovedBom, text),
+            ErpSources.Mes, T0), default);
+
+        Assert.Equal(text, (await ReadAsync(s => s.GetOrderAsync(made.OrderNo, default)))!.MesNote);
+    }
+
     [Fact]
     public async Task The_mes_refusing_a_cancellation_keeps_the_order_status_and_notes_why()
     {

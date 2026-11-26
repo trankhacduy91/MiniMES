@@ -79,11 +79,17 @@ public sealed class ErpProcessor(ErpStore store, TimeProvider time, ILogger<ErpP
         // A refused order did not reach production; a refused cancellation (CANNOT_CANCEL) only gets a note:
         // the order is running in the plant, whatever the ERP thinks.
         if (ack.Result == ErpAckResults.Rejected)
-            await s.SetMesNoteAsync(sent.OrderNo, $"{ack.Code}: {ack.Text}",
+            await s.SetMesNoteAsync(sent.OrderNo, Note(ack),
                 sent.MessageType == ErpMessageTypes.ProductionOrderReleased ? OrderStatus.RejectedByMes : null, ct);
         log.LogInformation("MES answered {Result} {Code} to {MessageType} of order {OrderNo}",
             ack.Result, ack.Code, sent.MessageType, sent.OrderNo);
     }
+
+    // The MES lists every error as "CODE: text; CODE: text": do not put the first code in front a second time.
+    private static string Note(ErpAck ack)
+        => string.IsNullOrWhiteSpace(ack.Text) ? ack.Code ?? "Rejected"
+         : ack.Code is null || ack.Text.StartsWith(ack.Code + ":", StringComparison.Ordinal) ? ack.Text
+         : $"{ack.Code}: {ack.Text}";
 
     // Not remembered (the transaction is not committed): after the fix, the same message is processed again.
     private ErpEnvelope Reject(ErpEnvelope msg, string code, string text, DateTime now)

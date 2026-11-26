@@ -21,6 +21,8 @@ public enum InboundOutcome
     Duplicate,    // this MessageId was received before: nothing done (rule I2)
     Rejected,     // stored as Failed with an error code, the ERP is told why (rules I4, I6, I7)
     Unsupported,  // not a message the MES takes (type, version, payload shape): dead-letter it
+    AnswerApplied,  // an ErpAck changed the outbox row it answers (Acknowledged / Rejected)
+    AnswerIgnored,  // an ErpAck for an unknown message, or one that changes nothing (repeated, late)
 }
 
 public sealed record InboundResult(InboundOutcome Outcome, string? WoNo = null, string? ErrorCode = null, string? ErrorText = null);

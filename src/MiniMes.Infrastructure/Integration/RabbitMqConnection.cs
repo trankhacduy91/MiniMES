@@ -13,12 +13,18 @@ namespace MiniMes.Infrastructure.Integration;
 // starts and serves the plant while the broker is down, the ERP interface simply joins later. After that, the
 // client's automatic recovery reconnects and re-registers consumers on its own.
 public sealed class RabbitMqConnection(IOptions<ErpOptions> options, TimeProvider time, ILogger<RabbitMqConnection> log)
-    : IAsyncDisposable
+    : IErpBrokerStatus, IAsyncDisposable
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private IConnection? _connection;
 
     public bool IsOpen => _connection?.IsOpen == true;
+
+    bool? IErpBrokerStatus.IsConnected => IsOpen;
+
+    // The connection if the first connect is done (it may be recovering: IsOpen false). Never waits: the dispatcher
+    // must record a failed try while the broker is away, not hang in the connect loop.
+    public IConnection? Current => _connection;
 
     public async Task<IConnection> GetAsync(CancellationToken ct)
     {

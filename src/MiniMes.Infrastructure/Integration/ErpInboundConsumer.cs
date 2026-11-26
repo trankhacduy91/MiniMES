@@ -38,7 +38,11 @@ public sealed class ErpDeliveryHandler(IServiceScopeFactory scopes, TimeProvider
             {
                 // A scope per try: a failed SaveChanges leaves the DbContext dirty, the next try starts clean.
                 using var scope = scopes.CreateScope();
-                var result = await scope.ServiceProvider.GetRequiredService<ISender>().Send(new ReceiveErpMessageCommand(envelope), ct);
+                // The ERP's answers (mes.erp-ack) and its orders (mes.erp-in) share this path; the type decides.
+                IRequest<InboundResult> command = envelope.MessageType == ErpMessageTypes.ErpAck
+                    ? new ApplyErpAckCommand(envelope)
+                    : new ReceiveErpMessageCommand(envelope);
+                var result = await scope.ServiceProvider.GetRequiredService<ISender>().Send(command, ct);
                 return result.Outcome == InboundOutcome.Unsupported ? DeliveryAction.DeadLetter : DeliveryAction.Ack;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -56,7 +60,7 @@ public sealed class ErpDeliveryHandler(IServiceScopeFactory scopes, TimeProvider
     }
 }
 
-// The consumer of mes.erp-in. Manual ack AFTER the database commit (inside the handler): a crash in between makes
+// The consumer of mes.erp-in (orders) and mes.erp-ack (answers), on one channel. Manual ack AFTER the database commit (inside the handler): a crash in between makes
 // the broker deliver again, and the inbox turns that into a Duplicate. Prefetch 10: never pull the whole queue
 // into memory. Deliveries are handled one at a time (the client's default dispatch concurrency is 1).
 public sealed class ErpInboundConsumer(RabbitMqConnection rabbit, ErpDeliveryHandler handler, ILogger<ErpInboundConsumer> log)
@@ -92,7 +96,8 @@ public sealed class ErpInboundConsumer(RabbitMqConnection rabbit, ErpDeliveryHan
                     await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: action == DeliveryAction.Requeue, stoppingToken);
             };
             await channel.BasicConsumeAsync(ErpTopology.MesInboundQueue, autoAck: false, consumer, stoppingToken);
-            log.LogInformation("Consuming ERP orders from {Queue}", ErpTopology.MesInboundQueue);
+            await channel.BasicConsumeAsync(ErpTopology.MesAckQueue, autoAck: false, consumer, stoppingToken);
+            log.LogInformation("Consuming ERP orders from {Queue} and answers from {AckQueue}", ErpTopology.MesInboundQueue, ErpTopology.MesAckQueue);
             try { await Task.Delay(Timeout.Infinite, stoppingToken); }
             catch (OperationCanceledException) { }
         }

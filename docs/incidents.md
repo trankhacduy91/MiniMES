@@ -289,3 +289,11 @@ Lỗi đáng nhớ (khó tìm nguyên nhân, có bài học) để dùng khi ph�
 - **Bài học:**
   - Fake cũng phải tôn trọng hệ điều hành như code thật: không dùng literal đường dẫn tuyệt đối, chỉ dùng `Path.Combine` hoặc `Path.GetTempPath()`.
   - "Chạy đúng lệnh của CI trên máy dev" không thay được CI thật khi runner khác hệ điều hành. Push thường xuyên hơn để lỗi lộ ra sớm, gần commit gây lỗi.
+
+## 2026-11-26 — Thêm một filtered index, script sửa dữ liệu cũ hết chạy (M8 bước 6)
+
+- **Triệu chứng:** khi chạy thử interface ERP, script đổi trạng thái WO bằng `sqlcmd` (`UPDATE WorkOrders SET Status = ...`) "chạy xong" nhưng WO không đổi. Gọi lại không qua script thì thấy `Msg 1934: UPDATE failed because the following SET options have incorrect settings: 'QUOTED_IDENTIFIER'`. Cùng câu lệnh đó ở M2–M7 vẫn chạy được.
+- **Nguyên nhân:** M8 bước 2 thêm filtered index `UX_WorkOrders_LiveExternalRef` lên `WorkOrders`. SQL Server chỉ cho ghi vào bảng có filtered index (hoặc indexed view, computed column có index) khi phiên bật `QUOTED_IDENTIFIER ON`. SqlClient của ứng dụng bật sẵn nên API không sao; `sqlcmd` mặc định **tắt**. Script của tôi còn nuốt lỗi vì chỉ in kết quả câu `SELECT` sau đó.
+- **Cách tìm:** bỏ phần lọc output, chạy đúng câu lệnh và đọc thông báo lỗi; nhớ lại ghi chú M3b mục 2.1 (đã gặp ở M6 bước 9 với bảng khác).
+- **Cách sửa:** `sqlcmd -I`. Rà repo: các script đo hiệu năng đều đã có `-I`; script nào chỉ ghi bảng không có filtered index thì không ảnh hưởng.
+- **Bài học:** thêm filtered index lên một bảng đang chạy không chỉ là việc của ứng dụng: mọi job SQL Agent, script bảo trì, công cụ ETL/report ghi vào bảng đó mà chạy với `QUOTED_IDENTIFIER OFF` sẽ hỏng từ hôm đó. Ở nhà máy, trước khi thêm loại index này, hỏi "còn ai ghi vào bảng này ngoài ứng dụng?". Và script thử nghiệm không được giấu lỗi của chính nó.
