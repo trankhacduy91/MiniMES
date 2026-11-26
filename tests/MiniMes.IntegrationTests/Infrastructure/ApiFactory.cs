@@ -1,6 +1,8 @@
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using MediatR;
+using MiniMes.Infrastructure.Integration;
+using MiniMes.Application.Integration;
 using MiniMes.Application.Planning;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
@@ -15,7 +17,10 @@ namespace MiniMes.IntegrationTests.Infrastructure;
 
 // Runs the real API in memory against the container DB. With mqttPort (M4 step 9) the MQTT ingest and its
 // background services run too, against the test broker on localhost.
-public sealed class ApiFactory(SqlServerFixture sql, int? mqttPort = null) : WebApplicationFactory<Program>
+// M8 step 7: with erp, the ERP interface runs too (consumer + outbox dispatcher) against the test RabbitMQ.
+public sealed record ErpBroker(int Port, string UserName, string Password);
+
+public sealed class ApiFactory(SqlServerFixture sql, int? mqttPort = null, ErpBroker? erp = null) : WebApplicationFactory<Program>
 {
     public const string JwtKey = "integration-test-key-at-least-32-chars!";
 
@@ -30,6 +35,13 @@ public sealed class ApiFactory(SqlServerFixture sql, int? mqttPort = null) : Web
         Environment.SetEnvironmentVariable("Spc__SamplerEnabled", "false");       // M7: tests drive the SPC sampler themselves
         Environment.SetEnvironmentVariable("Mqtt__Host", "localhost");
         Environment.SetEnvironmentVariable("Mqtt__Port", (mqttPort ?? 1883).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        // M8: process-wide too, so every factory sets it, on or off (an "on" left by the ERP host must not leak).
+        Environment.SetEnvironmentVariable("Erp__Enabled", erp is null ? "false" : "true");
+        Environment.SetEnvironmentVariable("Erp__RabbitMq__Host", "localhost");
+        Environment.SetEnvironmentVariable("Erp__RabbitMq__Port", (erp?.Port ?? 5672).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Environment.SetEnvironmentVariable("Erp__RabbitMq__UserName", erp?.UserName ?? "minimes");
+        Environment.SetEnvironmentVariable("Erp__RabbitMq__Password", erp?.Password ?? "");
+        Environment.SetEnvironmentVariable("Erp__DispatchIntervalSeconds", "1");
         builder.UseEnvironment("Testing"); // Program.cs: Testing -> MigrateAsync + seed
         // Tests never call the public Labelary service: a fake records the ZPL and returns a tiny PNG.
         builder.ConfigureTestServices(services =>
@@ -48,6 +60,12 @@ public sealed class ApiFactory(SqlServerFixture sql, int? mqttPort = null) : Web
             // M8 step 5: a second WorkOrderCompleted handler, after the outbox one, that can be made to fail.
             services.AddSingleton(CompletionFault);
             services.AddTransient<INotificationHandler<WorkOrderCompleted>, CompletionFaultHandler>();
+            // M8 step 7 (c): the real publisher, wrapped so a test can make it "crash" right after the broker took a message.
+            if (erp is not null)
+            {
+                services.AddSingleton<RabbitMqErpPublisher>();
+                services.AddSingleton<IErpPublisher>(sp => new CrashAfterPublish(sp.GetRequiredService<RabbitMqErpPublisher>(), PublishFault));
+            }
         });
     }
 
@@ -62,6 +80,25 @@ public sealed class ApiFactory(SqlServerFixture sql, int? mqttPort = null) : Web
     public ConsumptionFault ConsumptionFault { get; } = new();
 
     public CompletionFault CompletionFault { get; } = new();
+
+    public PublishFault PublishFault { get; } = new();
+}
+
+// The dispatcher dies between "the broker confirmed" and "Sent is saved": the row stays Pending and goes again.
+public sealed class PublishFault
+{
+    private int _crashes;
+    public void CrashAfterNextPublishes(int count) => Interlocked.Exchange(ref _crashes, count);
+    public bool TakeCrash() => Interlocked.Decrement(ref _crashes) >= 0;
+}
+
+public sealed class CrashAfterPublish(IErpPublisher inner, PublishFault fault) : IErpPublisher
+{
+    public async Task PublishAsync(MiniMes.Contracts.Erp.ErpEnvelope message, CancellationToken ct)
+    {
+        await inner.PublishAsync(message, ct);   // the broker has it now
+        if (fault.TakeCrash()) throw new IOException("Simulated crash after the broker confirmed the message.");
+    }
 }
 
 // Makes the completion of one work order throw after the ERP outbox rows were added (M8 rule I8).
